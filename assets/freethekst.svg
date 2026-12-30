@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>FREE KST: a set folder marked KST with FREE scrawled above it in red</title>
+  <rect width="512" height="512" fill="#f4f4f5"/>
+  <path d="M44 250 Q44 226 68 226 H176 L206 256 H444 Q468 256 468 280 V464 Q468 488 444 488 H68 Q44 488 44 464 Z" fill="#a9adb3" stroke="#1b1b1b" stroke-width="14" stroke-linejoin="round"/>
+  <!-- KST -->
+  <g fill="none" stroke="#1b1b1b" stroke-width="38" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M92 310 V438 M166 310 L98 378 L168 438"/>
+    <path d="M304 326 C288 298 226 300 226 340 C226 380 310 366 310 408 C310 448 240 448 222 416"/>
+    <path d="M352 310 H426 M389 310 V438"/>
+  </g>
+  <!-- FREE, by hand, in red -->
+  <g transform="translate(0 -6) rotate(-6 256 110)" fill="none" stroke="#e01b1b" stroke-width="34" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M64 176 L58 60 L128 50 M62 120 L114 112"/>
+    <path d="M166 182 L162 58 C236 38 238 116 168 120 L232 184"/>
+    <path d="M338 54 L272 60 L278 178 L344 170 M276 116 L328 110"/>
+    <path d="M452 44 L384 54 L390 176 L460 162 M388 112 L440 102"/>
+  </g>
+</svg>

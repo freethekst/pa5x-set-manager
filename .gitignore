@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/target/
+
+# Frontend
+node_modules/
+dist/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Research scratch output (large, regenerable)
+/kst/tests/out*/
+/kst/tests/r*/
+/kst/tests/diag/
+/kst/tests/kbd2style*/
+/kst/styles/
+/kst/__pycache__/
+
+# Local only: personal sets, screenshots, keyboard test material, machine settings
+/private/
+/.cargo/
+*.KST/
+*.kst/
+*.pa5xwork

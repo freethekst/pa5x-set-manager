@@ -1,0 +1,15 @@
+[package]
+name = "pa5x-format"
+description = "Readers and writers for Korg Pa5X set files (tree, KORF, OC31, KMP, PCM)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+memmap2.workspace = true
+
+[dev-dependencies]
+rayon.workspace = true
+sha2.workspace = true
