@@ -31,6 +31,12 @@ This is an independent community project. It is not affiliated with, endorsed by
 - Open, decrypt or convert protected (MG) content. Encrypted items are kept exactly as they are and can't be copied out.
 - Include Korg's factory sounds or samples, or anyone else's.
 
+## Download
+
+Windows installers will be on the [Releases](https://github.com/freethekst/pa5x-set-manager/releases) page. There is no release yet; until then, test builds of the latest code are under [Actions](https://github.com/freethekst/pa5x-set-manager/actions/workflows/installer.yml): open the newest run and download `PA5X-Set-Manager-Windows` (you need to be signed in to GitHub).
+
+The installer isn't code-signed, so Windows SmartScreen may warn about it. `SHA256SUMS.txt` lets you check that the file is the one GitHub built.
+
 ## Build
 
 You need Windows, Rust (stable, MSVC), the Visual Studio 2022 C++ Build Tools, Node.js and WebView2.

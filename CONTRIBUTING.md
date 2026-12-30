@@ -33,6 +33,14 @@ Most tests build small synthetic sets, so they run anywhere. The parity tests al
 
 You can set them in `.cargo/config.toml` under `[env]`; that file is git-ignored. The sets are only read. **Some of these tests name items or counts from the original development sets**, so on another set a failure may only mean the set is different. Making them general is a welcome first contribution.
 
+GitHub runs the tests on every pull request.
+
+## Releasing (maintainers)
+
+1. Set the new version in `app/src-tauri/tauri.conf.json`, `Cargo.toml` and `app/package.json`, and commit it (with the updated lock files).
+2. Push a tag with the same version, for example `v0.2.0`.
+3. GitHub builds the installer and puts it on a **draft** release. Install it, try it, edit the notes, then publish.
+
 ## Testing on a keyboard
 
 - Back up first: Save All to a USB drive, and keep a second copy.
