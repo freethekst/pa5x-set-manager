@@ -4,9 +4,11 @@
 
 A fast, careful set manager for the **Korg Pa5X**: open, organise, merge and clean up `.KST` sets on a PC. Written in Rust.
 
-> **Status: early.** It works and has been tested on a real Pa5X, but it isn't finished and there is no release yet. Always keep a backup of your set.
+> **Status: early.** It works and has been tested on a real Pa5X, but it isn't finished. Always keep a backup of your set.
 
 This is an independent community project. It is not affiliated with, endorsed by or supported by Korg.
+
+![The main window with a made-up demo set](docs/img/home.png)
 
 ## What it does today
 
@@ -33,9 +35,9 @@ This is an independent community project. It is not affiliated with, endorsed by
 
 ## Download
 
-Windows installers will be on the [Releases](https://github.com/freethekst/pa5x-set-manager/releases) page. There is no release yet; until then, test builds of the latest code are under [Actions](https://github.com/freethekst/pa5x-set-manager/actions/workflows/installer.yml): open the newest run and download `PA5X-Set-Manager-Windows` (you need to be signed in to GitHub).
+**[Download page](https://freethekst.github.io/pa5x-set-manager/)** with the Windows installer and photos, or go straight to the [releases](https://github.com/freethekst/pa5x-set-manager/releases). Test builds of the latest code are under [Actions](https://github.com/freethekst/pa5x-set-manager/actions/workflows/installer.yml) (you need to be signed in to GitHub).
 
-The installer isn't code-signed, so Windows SmartScreen may warn about it. `SHA256SUMS.txt` lets you check that the file is the one GitHub built.
+The installer isn't code-signed, so Windows SmartScreen may warn about it. `SHA256SUMS.txt` lets you check that the download is intact.
 
 ## Build
 
@@ -65,6 +67,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for tests, and for what to do if `cargo` 
 | `app/` | Desktop app (Tauri 2 and React) |
 | `kst/PA5X_SET_FORMAT.md` | **The `.KST` format, as far as it is known** |
 | `kst/*.py` | Python reference tools; the Rust output must match them byte for byte |
+| `kst/demo_set.py` | Makes two small made-up sets, for trying the app without a Pa5X |
+| `docs/` | The download page |
 | `kst/TEST_PLAN.md` | What has been confirmed on a real keyboard, and what hasn't |
 
 ## Helping

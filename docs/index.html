@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PA5X Set Manager: organise Korg Pa5X sets on Windows</title>
+<meta name="description" content="A free, open-source Windows program that organises, merges and cleans up Korg Pa5X .KST sets.">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://freethekst.github.io/pa5x-set-manager/">
+<link rel="icon" type="image/png" href="img/icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="PA5X Set Manager">
+<meta property="og:description" content="A free, open-source Windows program that organises, merges and cleans up Korg Pa5X .KST sets.">
+<meta property="og:url" content="https://freethekst.github.io/pa5x-set-manager/">
+<meta property="og:image" content="https://freethekst.github.io/pa5x-set-manager/img/home.png">
+<meta property="og:image:width" content="1920">
+<meta property="og:image:height" content="1140">
+<meta property="og:image:alt" content="The main window of PA5X Set Manager">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+/* Colours, buttons and corners are the app's own (app/src/App.css). */
+:root {
+  --bg: #f3f3f3;
+  --surface: #ffffff;
+  --hover: #f0f0f0;
+  --border: #e0e0e0;
+  --border-strong: #c8c8c8;
+  --text: #1a1a1a;
+  --text-muted: #5f5f5f;
+  --accent: #005fb8;
+  --on-accent: #ffffff;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  font-size: 16px;
+  line-height: 1.55;
+  color: var(--text);
+  background: var(--bg);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #202020;
+    --surface: #2b2b2b;
+    --hover: #333333;
+    --border: #3a3a3a;
+    --border-strong: #505050;
+    --text: #f3f3f3;
+    --text-muted: #a8a8a8;
+    --accent: #4cc2ff;
+    --on-accent: #000000;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 40px 20px 32px; overflow-wrap: break-word; }
+header, section, footer { max-width: 820px; margin: 0 auto; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+h1, h2 { font-weight: 600; line-height: 1.25; }
+h1 { margin: 0; font-size: 28px; }
+h2 { margin: 40px 0 12px; font-size: 20px; }
+p, ul, ol { margin: 0 0 12px; }
+ul, ol { padding-left: 24px; }
+li { margin-bottom: 6px; }
+
+.title { display: flex; align-items: center; gap: 16px; margin-bottom: 20px; }
+.title img { width: 72px; height: 72px; flex: none; border-radius: 4px; }
+.title p { margin: 4px 0 0; }
+.buttons { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.button {
+  display: inline-flex; align-items: center; justify-content: center; height: 36px; padding: 0 16px;
+  background: var(--surface); color: var(--text); text-decoration: none; white-space: nowrap;
+  border: 1px solid var(--border-strong); border-bottom-color: color-mix(in srgb, var(--border-strong) 70%, #000);
+  border-radius: 4px;
+}
+.button:hover { background: var(--hover); }
+.button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.button.primary:hover { background: var(--accent); filter: brightness(1.1); }
+.small, figcaption, footer { font-size: 14px; color: var(--text-muted); }
+
+figure { margin: 28px auto; max-width: 1100px; }
+figure.home { max-width: 1280px; }
+figure img { display: block; width: 100%; height: auto; border: 1px solid var(--border-strong); border-radius: 4px; }
+figcaption { max-width: 820px; margin: 8px auto 0; }
+footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border); }
+footer p { margin: 0; }
+@media (max-width: 480px) {
+  body { padding: 24px 16px; }
+  h1 { font-size: 24px; }
+  .title { align-items: flex-start; }
+  .title img { width: 56px; height: 56px; }
+  .button { height: 40px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="title">
+    <img src="img/icon.png" width="72" height="72" alt="">
+    <div>
+      <h1>PA5X Set Manager</h1>
+      <p>A Windows program that organises, merges and cleans up Korg Pa5X .KST sets.</p>
+    </div>
+  </div>
+  <div class="buttons">
+    <a class="button primary" href="https://github.com/freethekst/pa5x-set-manager/releases/latest/download/PA5X-Set-Manager-Setup.exe">Download for Windows</a>
+    <a class="button" href="https://github.com/freethekst/pa5x-set-manager">View the code</a>
+  </div>
+  <p class="small">Free and open source. Version 0.1, an early version: keep a backup of your set. <a href="https://github.com/freethekst/pa5x-set-manager/releases">All downloads</a></p>
+</header>
+
+<main>
+<figure class="home">
+  <picture>
+    <source srcset="img/home-dark.png" media="(prefers-color-scheme: dark)">
+    <img src="img/home.png" width="1920" height="1140" alt="The main window with a set open: item types and banks on the left, the items of the chosen bank on the right.">
+  </picture>
+</figure>
+
+<section>
+  <h2>What it does</h2>
+  <ul>
+    <li>Opens full .KST sets.</li>
+    <li>Shows the styles, keyboard sets, pads, sounds and drum kits in a set, and what uses what.</li>
+    <li>Moves, renames, copies and deletes items, and updates everything that used them.</li>
+    <li>Copies items from another set, with just the sounds and samples they need.</li>
+    <li>Removes samples that nothing uses.</li>
+    <li>Shows sample memory and preload against the keyboard’s limits.</li>
+    <li>Has undo and redo.</li>
+  </ul>
+  <p><strong>It never changes your original set. Every export is a new set folder.</strong></p>
+</section>
+
+<figure>
+  <img src="img/uses.png" width="1920" height="1380" loading="lazy" alt="A style is selected in the main window. The panel below it lists the sounds the style uses.">
+  <figcaption>Select a style to see which sounds it uses.</figcaption>
+</figure>
+<figure>
+  <img src="img/copy.png" width="2250" height="1200" loading="lazy" alt="Two sets open side by side in one window, with items being copied from one to the other.">
+  <figcaption>Open two sets side by side and copy from one to the other.</figcaption>
+</figure>
+
+<section>
+  <h2>Installing</h2>
+  <p>Download the installer and run it.</p>
+  <p>The installer isn’t code-signed, so Windows may show a blue “Windows protected your PC” box. If you downloaded it from this page, choose <strong>More info</strong>, then <strong>Run anyway</strong>. To check the file first, compare it with SHA256SUMS.txt on the <a href="https://github.com/freethekst/pa5x-set-manager/releases">downloads page</a>.</p>
+  <p>Then:</p>
+  <ol>
+    <li>Open a set.</li>
+    <li>Make your changes.</li>
+    <li>Use <strong>Export set</strong> to write a new set folder.</li>
+    <li>Copy the new set folder to a USB drive.</li>
+    <li>Load it on the keyboard.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>Good to know</h2>
+  <p>The program isn’t finished yet.</p>
+  <ul>
+    <li>SongBook entries and favourites aren’t updated when an item they point to moves.</li>
+    <li>Sets from older keyboards aren’t converted.</li>
+    <li>It doesn’t open or convert protected (MG) content, and it includes no Korg sounds.</li>
+    <li>Loading a set that had samples cleaned up hasn’t been confirmed on a real keyboard yet. Test it with a backup at hand.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>Help out</h2>
+  <p>Help is welcome from Rust developers, people who know the file formats, and Pa5X owners willing to test.</p>
+  <ul>
+    <li><a href="https://github.com/freethekst/pa5x-set-manager/issues">Report a problem or a test result</a></li>
+    <li><a href="https://github.com/freethekst/pa5x-set-manager/blob/main/kst/PA5X_SET_FORMAT.md">Read the format notes</a></li>
+    <li><a href="https://github.com/freethekst/pa5x-set-manager/blob/main/CONTRIBUTING.md">How to contribute</a></li>
+  </ul>
+</section>
+</main>
+
+<footer>
+  <p>An independent community project, not affiliated with Korg. Korg and Pa5X are trademarks of Korg Inc. Licensed under GPL-3.0.</p>
+</footer>
+</body>
+</html>
