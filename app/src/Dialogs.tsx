@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  BankInfo, CleanupOptions, Command, Meter, Numbering, Plan, Row, SaveReport, errorText, formatBytes, formatCount, getPlan, listItems,
-  inDesktopApp, listProblems, pickFolder, previewCommand, revealInExplorer, saveAs,
+  BankInfo, CleanupOptions, Command, Meter, Numbering, Plan, Row, SaveReport, errorText, formatBytes, formatCount, listItems,
+  inDesktopApp, listProblems, pickFolder, previewCommand, revealInExplorer,
 } from "./api";
 
 function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
@@ -144,11 +144,15 @@ function MemoryTable({ before, after }: { before: Meter[]; after: Meter[] }) {
 }
 
 /** Save As New Set: the plan to review, where to write it, then the result. */
-export function SaveDialog({ handle, root, suggested, onOpenSaved, onClose }: {
-  handle: number;
+export function SaveDialog({ version, root, suggested, onPlan, onExport, onOpenSaved, onClose }: {
+  /** Goes up with every edit: the plan is worked out again, so what is written is what was reviewed. */
+  version: number;
   root: string;
   /** Where to offer to save; for a new set, which has no folder of its own yet. */
   suggested?: string;
+  /** Both wait for edits that are still on their way. */
+  onPlan: () => Promise<Plan>;
+  onExport: (dest: string) => Promise<SaveReport>;
   onOpenSaved: (dest: string) => void;
   onClose: () => void;
 }) {
@@ -163,8 +167,14 @@ export function SaveDialog({ handle, root, suggested, onOpenSaved, onClose }: {
   });
 
   useEffect(() => {
-    getPlan(handle).then(setPlan).catch((e) => setError(errorText(e)));
-  }, [handle]);
+    let cancelled = false;
+    setPlan(null);
+    setError(null);
+    onPlan().then((p) => !cancelled && setPlan(p)).catch((e) => !cancelled && setError(errorText(e)));
+    return () => {
+      cancelled = true;
+    };
+  }, [version]);
 
   const browse = async () => {
     const folder = await pickFolder("Folder to save the new set in", dest);
@@ -176,7 +186,7 @@ export function SaveDialog({ handle, root, suggested, onOpenSaved, onClose }: {
     setSaving(true);
     setError(null);
     try {
-      setReport(await saveAs(handle, dest));
+      setReport(await onExport(dest));
     } catch (e) {
       setError(errorText(e));
     } finally {
