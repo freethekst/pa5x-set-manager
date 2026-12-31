@@ -539,14 +539,7 @@ fn build(root: &Path, model: &'static dyn KeyboardModel, files: Vec<FileSig>, sc
     for (i, t) in trees.iter_mut().enumerate() {
         t.source = i;
     }
-    let mut pcm_by_id = HashMap::with_capacity(kmp.samples.len());
-    for (f, file) in pcm_files.iter().enumerate() {
-        for (e, entry) in file.scan.entries.iter().enumerate() {
-            if let Some(id) = entry.sample_id {
-                pcm_by_id.insert(id, PcmLoc { file: f as u32, entry: e as u32 });
-            }
-        }
-    }
+    let pcm_by_id = crate::import::pcm_lookup_for_samples(&pcm_files, &kmp.samples);
     let mut index = SetIndex {
         root: root.to_path_buf(),
         model,
@@ -577,6 +570,31 @@ fn build(root: &Path, model: &'static dyn KeyboardModel, files: Vec<FileSig>, sc
 }
 
 impl SetIndex {
+    /// Both lists are in walk order. At the first mismatch the earlier path is the
+    /// added or removed file, or both paths agree and its size or mtime changed.
+    pub(crate) fn check_unchanged(&self) -> Result<(), String> {
+        let advice = "Save your work first. Reopen the set before exporting.";
+        let now = walk(&self.root).map_err(|e| format!("{e}. {advice}"))?;
+        let shell_file = |f: &FileSig| {
+            let name = f.rel.rsplit('/').next().unwrap_or_default();
+            name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini")
+        };
+        // Newly created shell files are irrelevant. Originals are still in the copy
+        // plan, so they may change contents but must still exist.
+        let mut before = self.files.iter();
+        let mut after = now.iter().filter(|f| !shell_file(f) || self.files.binary_search_by(|old| old.rel.cmp(&f.rel)).is_ok());
+        loop {
+            match (before.next(), after.next()) {
+                (None, None) => return Ok(()),
+                (Some(a), Some(b)) if a == b || (a.rel == b.rel && shell_file(a)) => continue,
+                (a, b) => {
+                    let file = a.into_iter().chain(b).min_by_key(|f| &f.rel).unwrap();
+                    return Err(format!("{} changed, was added or was removed on disk. {advice}", self.root.join(&file.rel).display()));
+                }
+            }
+        }
+    }
+
     /// Rebuild everything derived from the item lists: lookups, graph, memory, problems.
     /// Called after scanning, and again whenever edits produce a new view of the set.
     pub fn finish(&mut self) {

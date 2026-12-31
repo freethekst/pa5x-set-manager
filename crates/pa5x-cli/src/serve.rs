@@ -39,7 +39,7 @@ fn call(sets: &mut Sets, path: &str, body: &Value) -> Result<Value, String> {
         "/open_work" => {
             let mut work = session::open_work(Path::new(body["path"].as_str().ok_or("open_work needs a path")?))?;
             sets.next += 1;
-            let out = json!({ "handle": sets.next, "summary": session::call(&mut work.workspace, "summary", &Value::Null)?, "timings": work.timings, "new": work.new, "donors": work.donors, "notes": work.notes });
+            let out = json!({ "handle": sets.next, "summary": session::call(&mut work.workspace, "summary", &Value::Null)?, "timings": work.timings, "new": work.new, "donors": work.donors, "notes": work.notes, "partial": work.partial });
             sets.open.insert(sets.next, work.workspace);
             Ok(out)
         }

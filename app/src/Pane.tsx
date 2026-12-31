@@ -5,6 +5,7 @@ import {
 import { ToolIcon, TypeIcon } from "./Icons";
 import { ItemList, StatusFilter } from "./ItemList";
 import { Menu, MenuItem, MenuState } from "./Menu";
+import type { Work } from "./work";
 import { DragState, PER_PAGE, PageBar, TileLook, Tiles, bankCells, pageCount } from "./TileView";
 
 /** Where the user is inside one type: each type remembers its own bank and page. */
@@ -14,7 +15,8 @@ export interface Position {
 }
 
 /** One open set and where the user is in it. */
-export interface PaneState extends Opened {
+export interface PaneState extends Opened, Work {
+  summary: Opened["summary"];
   category: Category;
   view: "tile" | "list";
   positions: Partial<Record<Category, Position>>;
@@ -23,14 +25,10 @@ export interface PaneState extends Opened {
   selectedId: string | null;
   /** Bumped when the selection was made elsewhere (a link, Find), so the view goes to it. */
   revealToken: number;
-  /** Bumped after every edit, so lists and details are read again. */
+  /** Bumped after every edit, so lists and details are read again, and saves know what they saved. */
   version: number;
   /** A set started with New Set: it is not on disk until it is exported. */
   isNew?: boolean;
-  /** The work file this work is saved in, if it has one; changes are then saved as they are made. */
-  workPath?: string;
-  /** `version` at the last save of the work. */
-  savedVersion?: number;
 }
 
 /** The five types the keyboard has Select windows for, as the buttons on the left. */

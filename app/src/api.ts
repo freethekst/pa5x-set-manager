@@ -183,6 +183,16 @@ export function newSet(name: string): Promise<Opened> {
   return inDesktopApp ? invoke<Opened>("new_set", { name }) : bridge<Opened>("/new", { name });
 }
 
+/** What is missing from work that only partly came back. */
+export interface PartialWork {
+  /** Steps in the work file, and how many of them (from the first on) were done again. */
+  steps: number;
+  done: number;
+  /** Why step `done + 1` could not be done again. */
+  reason: string;
+  /** The steps left out, in words; the first is the one that failed. */
+  left_out: string[];
+}
 /** Saved work, opened again: its set, with every step done again. */
 export interface OpenedWork extends Opened {
   /** The work is on a new set. */
@@ -191,6 +201,8 @@ export interface OpenedWork extends Opened {
   donors: string[];
   /** Steps that could not be done again, and why. */
   notes: string[];
+  /** Set when steps were left out: this work must not be saved over the file it came from. */
+  partial: PartialWork | null;
 }
 export function openWork(path: string): Promise<OpenedWork> {
   return inDesktopApp ? invoke<OpenedWork>("open_work", { path }) : bridge<OpenedWork>("/open_work", { path });
@@ -220,8 +232,9 @@ export const previewCommand = (handle: number, command: Command) => call<{ label
 export const undo = (handle: number) => call<Applied>(handle, "undo");
 export const redo = (handle: number) => call<Applied>(handle, "redo");
 export const getPlan = (handle: number) => call<Plan>(handle, "plan");
-/** Save the work in progress (the steps done so far) to a work file. */
-export const saveWork = (handle: number, path: string, isNew: boolean) => call<{ path: string; steps: number }>(handle, "save_work", { path, new: isNew });
+/** Save the work in progress (the steps done so far) to a work file. `keep`: a file it must not be saved over. */
+export const saveWork = (handle: number, path: string, isNew: boolean, keep?: string) =>
+  call<{ path: string; steps: number }>(handle, "save_work", { path, new: isNew, ...(keep ? { keep } : {}) });
 export const saveAs = (handle: number, dest: string) => call<SaveReport>(handle, "save_as", { dest });
 
 /** Ask for a folder. Returns null when cancelled. */
@@ -279,24 +292,41 @@ export async function setWindowTitle(title: string): Promise<void> {
   await getCurrentWindow().setTitle(title);
 }
 
-/** Ask before the window closes while `dirty()` says there is unsaved work. Returns a function that stops asking. */
-export async function confirmBeforeClose(dirty: () => string | null): Promise<() => void> {
+/**
+ * Ask whether work that is not saved may be discarded. In the desktop app `window.confirm` answers
+ * with a promise, which counts as "yes" when it is not awaited; so ask through here, and await it.
+ */
+export async function confirmDiscard(message: string): Promise<boolean> {
+  if (!inDesktopApp) return window.confirm(message);
+  const { confirm } = await import("@tauri-apps/plugin-dialog");
+  return confirm(message, { title: "PA5X Set Manager", kind: "warning", okLabel: "Discard", cancelLabel: "Keep working" });
+}
+
+/**
+ * Ask before the window closes while `atRisk` says there is unsaved work. After the answer it is
+ * asked again with what the user agreed to lose, so work done meanwhile is not lost unseen. When
+ * the question cannot be shown, `closeUnasked` decides; `asked` hears of each one that was.
+ * Returns a function that stops asking.
+ */
+export async function confirmBeforeClose<T>(atRisk: (agreed: T | null) => { question: string; work: T } | null, asked: () => void, closeUnasked: (work: T) => boolean): Promise<() => void> {
   if (!inDesktopApp) {
     const handler = (e: BeforeUnloadEvent) => {
-      if (dirty()) e.preventDefault();
+      if (atRisk(null)) e.preventDefault();
     };
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
   }
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
-  const { confirm } = await import("@tauri-apps/plugin-dialog");
   return getCurrentWindow().onCloseRequested(async (event) => {
-    const what = dirty();
-    if (!what) return;
-    try {
-      if (!(await confirm(what, { title: "PA5X Set Manager", kind: "warning", okLabel: "Close", cancelLabel: "Keep working" }))) event.preventDefault();
-    } catch {
-      /* if the question cannot be asked, do not trap the user in the window */
+    for (let risk = atRisk(null); risk; risk = atRisk(risk.work)) {
+      try {
+        const { confirm } = await import("@tauri-apps/plugin-dialog");
+        const close = await confirm(risk.question, { title: "PA5X Set Manager", kind: "warning", okLabel: "Close", cancelLabel: "Keep working" });
+        asked();
+        if (!close) return event.preventDefault();
+      } catch {
+        if (!closeUnasked(risk.work)) return event.preventDefault();
+      }
     }
   });
 }

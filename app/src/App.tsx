@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Applied, BankInfo, Category, Command, Details, Found, Meter, Opened, Problem, applyCommand, closeSet, confirmBeforeClose, errorText,
-  formatBytes, formatCount, isFileCategory, isSoundCategory, isWorkFile, itemDetails, listItems, listProblems, newSet, openSet, openWork,
-  pickSetFolder, pickWorkFile, redo, saveWork, searchItems, setWindowTitle, undo,
+  Applied, BankInfo, Category, Command, Details, Found, Meter, Opened, PartialWork, Problem, applyCommand, closeSet, confirmBeforeClose, confirmDiscard, errorText,
+  formatBytes, formatCount, getPlan, isFileCategory, isSoundCategory, isWorkFile, itemDetails, listItems, listProblems, newSet, openSet, openWork,
+  pickSetFolder, pickWorkFile, redo, saveAs, saveWork, searchItems, setWindowTitle, undo,
 } from "./api";
 import { CleanupDialog, NumberingDialog, RenameDialog, SaveDialog } from "./Dialogs";
 import { Dock, DockTab } from "./Dock";
 import { ToolIcon, ToolName } from "./Icons";
 import { Menu, MenuItem, MenuState } from "./Menu";
 import { MAIN_TYPES, OTHER_TYPES, Pane, PaneState, currentBank } from "./Pane";
+import { closingUnasked, edited, mayDiscard, mayWrite, oneAtATime, refusal, saved, unsaved } from "./work";
 import { DragState, SOUND_SLOTS, TILE_LOOKS, TileLook } from "./TileView";
 import "./App.css";
 
@@ -63,18 +64,48 @@ function Tool({ icon, label, hint, onClick, disabled, wide }: { icon: ToolName; 
   );
 }
 
-type Dialog =
+/** `handle`: the set the dialog was opened for; what it does is only done to that one. */
+type Dialog = { handle: number } & (
   | { kind: "rename"; id: string; name: string }
   | { kind: "numbering"; bank: BankInfo }
   | { kind: "bank"; category: Category; bank: BankInfo | null }
   | { kind: "cleanup" }
-  | { kind: "export" };
+  | { kind: "recovered"; file: string; partial: PartialWork }
+  | { kind: "export" }
+);
 
 const fresh = (opened: Opened, extra: Partial<PaneState> = {}): PaneState => ({
   ...opened, category: "styles", view: "tile", positions: {}, selection: [], selectedId: null, revealToken: 0, version: 0, ...extra,
 });
-/** Work that is neither exported nor in a work file. */
-const unsaved = (p: PaneState | null) => !!p && p.summary.history.dirty && p.savedVersion !== p.version;
+const mineIs = (p: PaneState | null) => (p?.isNew ? "the new set" : p?.summary.name ?? "");
+
+/** Says which steps of a work file did not come back, and that the file itself is safe. */
+function RecoveredDialog({ file, partial, onSave, onClose }: { file: string; partial: PartialWork; onSave: () => void; onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  const title = "Some steps could not be done again";
+  const listed = partial.left_out.slice(0, 10);
+  return (
+    <div className="modal-backdrop">
+      <div className="modal" role="alertdialog" aria-modal="true" aria-label={title}>
+        <h2>{title}</h2>
+        <p>{partial.done} of the {partial.steps} steps in {nameOf(file)} came back. Step {partial.done + 1} no longer works ({partial.reason}), so these were left out:</p>
+        <div>
+          {listed.map((what, i) => <div key={i}>{partial.done + 1 + i}. {what}</div>)}
+          {partial.left_out.length > listed.length && <div>and {partial.left_out.length - listed.length} more</div>}
+        </div>
+        <p>{nameOf(file)} is not changed and still has every step. What came back is not saved yet: Save asks for a new file.</p>
+        <div className="modal-buttons">
+          <button className="button primary" onClick={onSave} autoFocus>Save Work As…</button>
+          <button className="button" onClick={onClose}>Close</button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export default function App() {
   const [panes, setPanes] = useState<Panes>([null, null]);
@@ -106,17 +137,39 @@ export default function App() {
   /** Which menu of the menu bar is open, so moving across the bar switches menus as in Windows. */
   const [barMenu, setBarMenu] = useState<string | null>(null);
   const closedRef = useRef<{ name: string | null; at: number }>({ name: null, at: 0 });
+  /** The panes as they are now; `panes` is what was drawn last. All changes go through `update`, so a
+   *  check and the change it allows see the same state, however React groups its updates. */
   const panesRef = useRef(panes);
-  panesRef.current = panes;
+  const update = useCallback((change: (now: Panes) => Panes) => {
+    panesRef.current = change(panesRef.current);
+    setPanes(panesRef.current);
+  }, []);
+  /** Edits, undo and redo of your set, in the order they were asked for. */
+  const [edits] = useState(oneAtATime);
+  /** Saves of your work, and loading what takes its place: a work file is never read while it is written. */
+  const [saves] = useState(oneAtATime);
+  /** What is being opened in place of your set, if anything. Until it is there, your set stays as it is. */
+  const loadingRef = useRef<string | null>(null);
+  const choiceRef = useRef(0);
+  /** Your work as it was when it was last exported. */
+  const exportedRef = useRef<PaneState | null>(null);
+  const [unasked] = useState(closingUnasked);
   const dragRef = useRef<DragState | null>(null);
 
   const patch = useCallback((side: Side, change: Partial<PaneState> | null) => {
-    setPanes((p) => {
+    update((p) => {
       const next: Panes = [...p];
       next[side] = change === null ? null : p[side] ? { ...p[side]!, ...change } : null;
       return next;
     });
-  }, []);
+  }, [update]);
+  /** Take in a reply about your set by one of the rules in work.ts. False: it was not for the work as it is now. */
+  const settle = useCallback((rule: (now: PaneState | null) => PaneState | null) => {
+    const now = panesRef.current[MINE];
+    const next = rule(now);
+    if (next !== now) update((p) => [next, p[SOURCE]]);
+    return next !== now;
+  }, [update]);
   const say = (text: string, error = false) => setMessage({ text, error });
   const working = (side: Side, on: boolean) => setBusy((b) => (side === MINE ? [on, b[1]] : [b[0], on]));
   const remember = (path: string) =>
@@ -126,17 +179,66 @@ export default function App() {
       return next;
     });
 
-  /** Before your set is replaced: ask, if it holds work that is saved nowhere. */
-  const mayReplace = () => {
-    const mine = panesRef.current[MINE];
-    return !unsaved(mine) || window.confirm(`Your work on ${mine!.isNew ? "the new set" : mine!.summary.name} is not saved. Discard it?`);
+  /**
+   * For one action that discards your set. The function it gives does `go` if nothing unsaved is
+   * lost by that, asking first where needed, and returns what `go` gives, or null if it was not done.
+   * What the user agreed to lose is not asked about twice, but anything newer is; so call it again
+   * when time has passed. `only`: the set the action is about, if it is about one.
+   */
+  const discarding = (question: (name: string) => string, agreed: PaneState | null, only?: number) => async <T,>(go: () => T): Promise<T | null> => {
+    for (;;) {
+      if (edits.busy() || saves.busy()) {
+        await edits.idle();
+        await saves.idle();
+        continue;
+      }
+      const now = panesRef.current[MINE];
+      if (only !== undefined && now?.handle !== only) return null;
+      if (mayDiscard(now, agreed)) return go(); // nothing can come between the check and this
+      if (!(await confirmDiscard(question(mineIs(now))))) return null;
+      agreed = now;
+    }
+  };
+  /** Replacing your set, one replacement at a time; `agreed`: work that may go without a question. */
+  const replacing = (agreed: PaneState | null = null) => {
+    if (!loadingRef.current) return discarding((name) => `Your work on ${name} is not saved. Discard it?`, agreed);
+    say(`Wait until ${loadingRef.current} is open.`, true);
+    return null;
+  };
+  /**
+   * Load what takes the place of your set, and put it there. From the last check until it is there
+   * or has failed, your set cannot change: `run`, `step` and `save` refuse, and an autosave waits.
+   */
+  const load = async <T extends Opened>(replace: ReturnType<typeof discarding>, what: string, open: () => Promise<T>, place: (opened: T) => void) => {
+    const started = await replace(() => {
+      loadingRef.current = what;
+      return {
+        done: saves.run(async () => {
+          try {
+            place(await open());
+          } finally {
+            loadingRef.current = null;
+          }
+        }),
+      };
+    });
+    if (!started) return;
+    working(MINE, true);
+    setMessage(null);
+    try {
+      await started.done;
+    } catch (e) {
+      say(`Could not open ${what}: ${errorText(e)}`, true);
+    } finally {
+      working(MINE, false);
+    }
   };
 
   /** Put a set in a browser, closing what was there. */
   const show = useCallback((side: Side, state: PaneState) => {
     const previous = panesRef.current[side];
     if (previous && previous.handle !== state.handle) closeSet(previous.handle).catch(() => {});
-    setPanes((p) => {
+    update((p) => {
       const next: Panes = [...p];
       next[side] = state;
       return next;
@@ -144,7 +246,7 @@ export default function App() {
     setFocus(side);
     setDetails(null);
     setTrail((h) => h.filter((x) => x.side !== side));
-  }, []);
+  }, [update]);
 
   /** The set items are copied from. Opening one never touches your set. */
   const openSource = useCallback(async (path?: string | null) => {
@@ -163,55 +265,45 @@ export default function App() {
   }, [show]);
 
   /** Open work saved earlier: its set, its steps, and the set it copied from. */
-  const openSavedWork = useCallback(async (path?: string | null, sure = false) => {
-    if (!sure && !mayReplace()) return;
+  const openSavedWork = useCallback(async (path?: string | null) => {
+    const replace = replacing();
+    if (!replace || !(await replace(() => true))) return;
     const file = path ?? (await pickWorkFile());
     if (!file) return;
-    working(MINE, true);
-    setMessage(null);
-    try {
-      const work = await openWork(file);
-      show(MINE, fresh(work, { isNew: work.new, workPath: file, savedVersion: 0 }));
+    await load(replace, file, () => openWork(file), (work) => {
+      // work that only partly came back has no file: saving it to this one would lose the other steps
+      show(MINE, fresh(work, { isNew: work.new, ...(work.partial ? { recoveredFrom: file } : { workPath: file, savedVersion: 0 }) }));
       remember(file);
       const from = work.donors[work.donors.length - 1];
       if (from && panesRef.current[SOURCE]?.summary.root.toLowerCase() !== from.toLowerCase()) openSource(from);
+      if (work.partial) setDialog({ kind: "recovered", handle: work.handle, file, partial: work.partial });
       if (work.notes.length) say(work.notes.join(" "), true);
       else say(`Opened ${nameOf(file)}: ${work.summary.history.steps} step${work.summary.history.steps === 1 ? "" : "s"} done again.`);
-    } catch (e) {
-      say(`Could not open ${file}: ${errorText(e)}`, true);
-    } finally {
-      working(MINE, false);
-    }
+    });
   }, [show, openSource]);
 
-  /** Open a set as your set. */
-  const openMine = useCallback(async (path?: string | null, sure = false) => {
-    if (path && isWorkFile(path)) return openSavedWork(path, sure);
-    if (!sure && !mayReplace()) return;
+  /** Open a set as your set; `agreed`: work that may go without a question. */
+  const openMine = useCallback(async (path?: string | null, agreed: PaneState | null = null) => {
+    if (path && isWorkFile(path)) return openSavedWork(path);
+    const replace = replacing(agreed);
+    if (!replace || !(await replace(() => true))) return;
     const folder = path ?? (await pickSetFolder());
     if (!folder) return;
-    working(MINE, true);
-    setMessage(null);
-    try {
-      show(MINE, fresh(await openSet(folder)));
+    await load(replace, folder, () => openSet(folder), (opened) => {
+      show(MINE, fresh(opened));
       remember(folder);
-    } catch (e) {
-      say(`Could not open ${folder}: ${errorText(e)}`, true);
-    } finally {
-      working(MINE, false);
-    }
+    });
   }, [show, openSavedWork]);
 
   /** Start a new, empty set as your set. The set that was open becomes the one to copy from. */
   const create = useCallback(async () => {
-    if (!mayReplace()) return;
-    const [mine, source] = panesRef.current;
-    working(MINE, true);
-    try {
-      const opened = await newSet("New Set");
+    const replace = replacing();
+    if (!replace) return;
+    await load(replace, "the new set", () => newSet("New Set"), (opened) => {
+      const [mine, source] = panesRef.current;
       if (mine && !mine.isNew && !mine.summary.history.dirty && !source) {
         // keep the set that was open, as the one to copy from
-        setPanes([fresh(opened, { isNew: true }), { ...mine, selection: [], selectedId: null }]);
+        update(() => [fresh(opened, { isNew: true }), { ...mine, selection: [], selectedId: null }]);
         setFocus(MINE);
         setDetails(null);
         setTrail([]);
@@ -220,36 +312,38 @@ export default function App() {
         show(MINE, fresh(opened, { isNew: true }));
         say(source ? "New set started. Copy into it from the set beside it." : "New set started. Use Copy from set on the toolbar to fill it.");
       }
-    } catch (e) {
-      say(`Could not start a new set: ${errorText(e)}`, true);
-    } finally {
-      working(MINE, false);
-    }
+    });
   }, [show]);
 
-  const close = useCallback((side: Side) => {
+  const close = useCallback(async (side: Side) => {
     const state = panesRef.current[side];
     if (!state) return;
-    if (side === MINE && unsaved(state) && !window.confirm(`Close ${state.isNew ? "the new set" : state.summary.name} and discard the work that is not saved?`)) return;
-    closeSet(state.handle).catch(() => {});
-    patch(side, null);
-    setFocus(MINE);
-    setDetails(null);
-    setTrail((h) => h.filter((x) => x.side !== side));
+    const go = () => {
+      closeSet(state.handle).catch(() => {});
+      patch(side, null);
+      setFocus(MINE);
+      setDetails(null);
+      setTrail((h) => h.filter((x) => x.side !== side));
+    };
+    if (side === SOURCE) go();
+    else await discarding((name) => `Close ${name} and discard the work that is not saved?`, null, state.handle)(go);
   }, [patch]);
 
   // reopen what was open last time, and remember what is open now
+  const reopened = useRef(false);
   useEffect(() => {
+    if (reopened.current) return; // in development React runs this twice
+    reopened.current = true;
     try {
       const saved: (string | null)[] = JSON.parse(localStorage.getItem(REMEMBER_KEY) ?? "[]");
-      if (saved[0]) openMine(saved[0], true);
+      if (saved[0]) openMine(saved[0]);
       if (saved[1]) openSource(saved[1]);
     } catch { /* nothing remembered */ }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    // work comes back through its work file; a new set that was never saved is not something to come back to
+    // work comes back through its work file, also when that only partly works; a new set that was never saved is not something to come back to
     const [mine, source] = panes;
-    localStorage.setItem(REMEMBER_KEY, JSON.stringify([mine ? mine.workPath ?? (mine.isNew ? null : mine.summary.root) : null, source?.summary.root ?? null]));
+    localStorage.setItem(REMEMBER_KEY, JSON.stringify([mine ? mine.workPath ?? mine.recoveredFrom ?? (mine.isNew ? null : mine.summary.root) : null, source?.summary.root ?? null]));
   }, [panes]);
 
   // ---------------------------------------------------------------- saving work
@@ -259,36 +353,54 @@ export default function App() {
     const mine = panesRef.current[MINE];
     if (!mine) return;
     let path = mine.workPath;
+    let choice: number | undefined;
     if (!path || as) {
-      const base = mine.isNew ? "New Set" : mine.summary.name.replace(/\.kst$/i, "");
-      const folder = mine.workPath ? folderOf(mine.workPath) : folderOf(mine.isNew ? panesRef.current[SOURCE]?.summary.root ?? recent[0] ?? "D:\\x" : mine.summary.root);
+      const from = mine.workPath ?? mine.recoveredFrom;
+      const base = mine.recoveredFrom ? `${nameOf(mine.recoveredFrom).replace(/\.pa5xwork$/i, "")} (recovered)` : mine.isNew ? "New Set" : mine.summary.name.replace(/\.kst$/i, "");
+      const folder = from ? folderOf(from) : folderOf(mine.isNew ? panesRef.current[SOURCE]?.summary.root ?? recent[0] ?? "D:\\x" : mine.summary.root);
       path = (await pickWorkFile(`${folder}\\${base}.pa5xwork`)) ?? undefined;
       if (!path) return;
+      choice = ++choiceRef.current;
     }
+    const why = refusal(panesRef.current[MINE], mine.handle, loadingRef.current);
+    if (why) return say(why, true);
+    const asked = { handle: mine.handle, version: mine.version, path, choice };
     try {
-      await saveWork(mine.handle, path, !!mine.isNew);
-      const now = panesRef.current[MINE];
-      if (now?.handle === mine.handle) patch(MINE, { workPath: path, savedVersion: now.version });
-      remember(path);
-      say(`Work saved to ${path}. From now on every change is saved there as you make it.`);
+      const { file, current } = await saves.run(async () => {
+        // when its turn comes the work may have another file, chosen meanwhile: then it goes there
+        const now = panesRef.current[MINE];
+        const file = mayWrite(now, asked) ? asked.path : now?.handle === asked.handle ? now.workPath : undefined;
+        if (!file) throw new Error("that set is no longer open");
+        await saveWork(asked.handle, file, !!mine.isNew, mine.recoveredFrom);
+        return { file, current: settle((now) => saved(now, { ...asked, path: file })) };
+      });
+      remember(file);
+      say(`Work saved to ${file}.${current ? " From now on every change is saved there as you make it." : ""}`);
     } catch (e) {
       say(`Could not save the work: ${errorText(e)}`, true);
     }
-  }, [patch, recent]);
+  }, [saves, settle, recent]);
 
   // once the work has a file, every change goes into it
   const mine = panes[MINE];
-  const [autoHandle, autoPath, autoVersion, autoSaved, autoNew] = [mine?.handle, mine?.workPath, mine?.version, mine?.savedVersion, !!mine?.isNew];
+  const [autoHandle, autoPath, autoVersion, autoSaved, autoNew, autoKeep] = [mine?.handle, mine?.workPath, mine?.version, mine?.savedVersion, !!mine?.isNew, mine?.recoveredFrom];
   useEffect(() => {
-    if (autoHandle === undefined || !autoPath || autoVersion === autoSaved) return;
+    if (autoHandle === undefined || autoVersion === undefined || !autoPath || autoVersion === autoSaved) return;
     let cancelled = false;
-    saveWork(autoHandle, autoPath, autoNew)
-      .then(() => !cancelled && patch(MINE, { savedVersion: autoVersion }))
+    saves
+      .run(async () => {
+        // when its turn comes, there may be a newer version to save, another file or another set;
+        // a newer version or another file has its own autosave
+        const save = { handle: autoHandle, version: autoVersion, path: autoPath };
+        if (cancelled || !mayWrite(panesRef.current[MINE], save)) return;
+        await saveWork(autoHandle, autoPath, autoNew, autoKeep);
+        if (!cancelled) settle((now) => saved(now, save));
+      })
       .catch((e) => !cancelled && say(`Could not save the work to ${autoPath}: ${errorText(e)}`, true));
     return () => {
       cancelled = true;
     };
-  }, [autoHandle, autoPath, autoVersion, autoSaved, autoNew, patch]);
+  }, [autoHandle, autoPath, autoVersion, autoSaved, autoNew, autoKeep, saves, settle]);
 
   // the title bar names your set and marks unsaved work; closing the window asks first
   const title = mine ? `${mine.isNew ? "New Set" : mine.summary.name}${unsaved(mine) ? " *" : ""} – PA5X Set Manager` : "PA5X Set Manager";
@@ -296,14 +408,20 @@ export default function App() {
     setWindowTitle(title).catch(() => {});
   }, [title]);
   useEffect(() => {
-    const stop = confirmBeforeClose(() => {
-      const state = panesRef.current[MINE];
-      return unsaved(state) ? `Your work on ${state!.isNew ? "the new set" : state!.summary.name} is not saved (Save Work) and not exported. Close anyway?` : null;
+    const stop = confirmBeforeClose<PaneState>((agreed) => {
+      const work = panesRef.current[MINE];
+      // an edit still on its way is not saved either
+      if (!work || (mayDiscard(work, agreed) && (agreed || !edits.busy()))) return null;
+      return { question: `Your work on ${mineIs(work)} is not saved (Save Work) and not exported. Close anyway?`, work };
+    }, unasked.asked, (work) => {
+      if (unasked.mayClose(work, edits.busy())) return true;
+      say(`Your work on ${mineIs(work)} is not saved, and the question about that could not be shown. Save it, or close the window again to discard it.`, true);
+      return false;
     });
     return () => {
       stop.then((f) => f()).catch(() => {});
     };
-  }, []);
+  }, [edits, unasked]);
 
   // search as you type, in the browser clicked last
   const shown = panes[focus] ?? panes[MINE];
@@ -358,46 +476,54 @@ export default function App() {
 
   // ---------------------------------------------------------------- editing (always your set)
 
-  /** Do one edit on your set. Rejects with the engine's reason when it is refused. */
-  const run = useCallback(async (command: Command, select?: string[], from?: number): Promise<Applied | undefined> => {
-    const state = panesRef.current[MINE];
-    if (!state) return;
-    const done = await applyCommand(state.handle, command, from);
-    const now = panesRef.current[MINE];
-    if (!now || now.handle !== state.handle) return done;
-    patch(MINE, {
-      summary: done.summary,
-      version: now.version + 1,
-      revealToken: now.revealToken + 1,
-      ...(select ? { selection: select, selectedId: select[0] ?? null } : {}),
+  /** Refuse what was prepared for a set that is no longer your set, or is about to be replaced. */
+  const stillMine = useCallback((handle: number) => {
+    const why = refusal(panesRef.current[MINE], handle, loadingRef.current);
+    if (why) throw new Error(why);
+  }, []);
+
+  /**
+   * Do one edit on the set `handle`, the one it was prepared for. Rejects with the reason when it is
+   * refused. `from`: the set beside it that an import takes its items from.
+   */
+  const run = useCallback((handle: number, command: Command, select?: string[], from?: number): Promise<Applied> => {
+    return edits.run(async () => {
+      stillMine(handle);
+      if (from !== undefined && panesRef.current[SOURCE]?.handle !== from) throw new Error("The set to copy from is no longer open.");
+      const done = await applyCommand(handle, command, from);
+      const change = { summary: done.summary, ...(select ? { selection: select, selectedId: select[0] ?? null } : {}) };
+      if (settle((now) => edited(now, handle, change))) say(done.label);
+      return done;
     });
-    say(done.label);
-    return done;
-  }, [patch]);
+  }, [edits, settle, stillMine]);
 
   const step = useCallback(async (which: "undo" | "redo") => {
     const state = panesRef.current[MINE];
     if (!state) return;
     try {
-      const done = await (which === "undo" ? undo : redo)(state.handle);
-      patch(MINE, { summary: done.summary, version: state.version + 1, revealToken: state.revealToken + 1 });
-      say(`${which === "undo" ? "Undid" : "Redid"}: ${done.label}`);
+      await edits.run(async () => {
+        stillMine(state.handle);
+        const done = await (which === "undo" ? undo : redo)(state.handle);
+        if (settle((now) => edited(now, state.handle, { summary: done.summary }))) say(`${which === "undo" ? "Undid" : "Redid"}: ${done.label}`);
+      });
     } catch (e) {
       say(errorText(e), true);
     }
-  }, [patch]);
+  }, [edits, settle, stillMine]);
 
-  const startRename = useCallback((id: string) => {
+  const startRename = useCallback((handle: number, id: string) => {
     const state = panesRef.current[MINE];
-    if (!state || !isFileCategory(state.category)) return;
-    itemDetails(state.handle, id).then((d) => setDialog({ kind: "rename", id, name: d.title })).catch((e) => say(errorText(e), true));
+    if (state?.handle !== handle || !isFileCategory(state.category)) return;
+    itemDetails(handle, id)
+      .then((d) => panesRef.current[MINE]?.handle === handle && setDialog({ kind: "rename", handle, id, name: d.title }))
+      .catch((e) => say(errorText(e), true));
   }, []);
 
   /** Delete the selection of your set; with `dependents`, what only it used goes too. */
   const remove = useCallback((dependents: boolean) => {
     const state = panesRef.current[MINE];
     if (!state || state.selection.length === 0 || !(isFileCategory(state.category) || isSoundCategory(state.category))) return;
-    run({ type: "delete", items: state.selection, dependents }, []).catch((e) => say(errorText(e), true));
+    run(state.handle, { type: "delete", items: state.selection, dependents }, []).catch((e) => say(errorText(e), true));
   }, [run]);
 
   /**
@@ -423,8 +549,8 @@ export default function App() {
           const named = (list: BankInfo[] | undefined) => list?.find((b) => b.name.toLowerCase() === name.toLowerCase());
           let home = named(banks);
           if (!home) {
-            const made = await run({ type: "new_bank", category, name });
-            home = named(made?.summary.categories.find((c) => c.key === category)?.banks);
+            const made = await run(state.handle, { type: "new_bank", category, name });
+            home = named(made.summary.categories.find((c) => c.key === category)?.banks);
           }
           if (!home) return say(`Could not make the bank ${name}.`, true);
           bank = home.folder;
@@ -434,9 +560,9 @@ export default function App() {
           shownBank = bank;
         }
       }
-      await run({ type: "import", set: 1, items: ids, bank, index: file ? where?.at ?? null : null, slot: file ? null : where?.at ?? null }, undefined, origin.handle);
+      await run(state.handle, { type: "import", set: 1, items: ids, bank, index: file ? where?.at ?? null : null, slot: file ? null : where?.at ?? null }, undefined, origin.handle);
       const now = panesRef.current[MINE];
-      if (now) patch(MINE, { category, ...(shownBank && !where ? { positions: { ...now.positions, [category]: { bank: shownBank, page: 0 } } } : {}) });
+      if (now?.handle === state.handle) patch(MINE, { category, ...(shownBank && !where ? { positions: { ...now.positions, [category]: { bank: shownBank, page: 0 } } } : {}) });
     } catch (e) {
       say(errorText(e), true);
     }
@@ -463,8 +589,8 @@ export default function App() {
         return; // a bank is not reordered by dragging (yet)
       } else if (isFileCategory(d.category)) {
         const index = target.drop === "cell" ? Number(target.pos) : null;
-        if (copy) await run({ type: "import", set: 0, items: d.ids, bank: target.folder ?? "", index, slot: null });
-        else await run({ type: "move_items", items: d.ids, bank: target.folder ?? "", index }, d.ids);
+        if (copy) await run(state.handle, { type: "import", set: 0, items: d.ids, bank: target.folder ?? "", index, slot: null });
+        else await run(state.handle, { type: "move_items", items: d.ids, bank: target.folder ?? "", index }, d.ids);
       } else if (isSoundCategory(d.category)) {
         let slot = Number(target.pos);
         if (target.drop === "folder") {
@@ -477,7 +603,7 @@ export default function App() {
           }
           if (slot < 0) return say(`${target.bank} has no room for ${d.ids.length} sound(s) in a row.`, true);
         }
-        await run({ type: "place_sounds", items: d.ids, bank: target.bank ?? "", slot, copy }, copy ? undefined : d.ids);
+        await run(state.handle, { type: "place_sounds", items: d.ids, bank: target.bank ?? "", slot, copy }, copy ? undefined : d.ids);
       }
     } catch (e) {
       say(errorText(e), true);
@@ -531,7 +657,9 @@ export default function App() {
         return;
       }
       const el = targetAt(u.clientX, u.clientY);
-      if (el) drop(current, el.dataset, u.ctrlKey);
+      const why = refusal(panesRef.current[side], state.handle, null);
+      if (el && why) say(why, true);
+      else if (el) drop(current, el.dataset, u.ctrlKey);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -545,6 +673,7 @@ export default function App() {
     if (!state) return;
     try {
       const d = await itemDetails(state.handle, id);
+      if (panesRef.current[side]?.handle !== state.handle) return;
       if (keep && state.selectedId && state.selectedId !== id) {
         setTrail((h) => [...h.slice(-49), { side, id: state.selectedId! }]);
       }
@@ -576,10 +705,10 @@ export default function App() {
       else if (e.ctrlKey && key === "z" && !e.shiftKey) step("undo");
       else if (e.ctrlKey && (key === "y" || (key === "z" && e.shiftKey))) step("redo");
       else if (e.ctrlKey && key === "s") save(e.shiftKey);
-      else if (e.ctrlKey && key === "e") state && setDialog({ kind: "export" });
+      else if (e.ctrlKey && key === "e") state && setDialog({ kind: "export", handle: state.handle });
       else if (e.altKey && e.key === "ArrowLeft") back();
       else if (e.ctrlKey && key === "a") { /* items are selected by the tiles or the list; never the whole window's text */ }
-      else if (e.key === "F2") inMine && state?.selection.length === 1 && startRename(state.selection[0]);
+      else if (e.key === "F2") inMine && state?.selection.length === 1 && startRename(state.handle, state.selection[0]);
       else if (e.key === "Delete") inMine && remove(e.shiftKey);
       else return;
       e.preventDefault();
@@ -610,13 +739,18 @@ export default function App() {
       : shown && t
         ? `${shown.summary.name}: ${formatCount(t.files)} files, opened in ${(t.total_ms / 1000).toFixed(1)} s · ${shown.summary.errors} errors, ${shown.summary.warnings} warnings`
         : "Ready";
+  const isUnsaved = unsaved(mine);
+  const canSave = isUnsaved || !!history?.dirty;
+  const changes = !history?.steps ? "Changes undone" : `${history.steps} change${history.steps === 1 ? "" : "s"}`;
   const workState = !mine
     ? ""
-    : !history?.dirty
-      ? "No changes"
-      : mine.workPath && mine.savedVersion === mine.version
-        ? `${history.steps} change${history.steps === 1 ? "" : "s"} · saved in ${nameOf(mine.workPath)}`
-        : `${history.steps} change${history.steps === 1 ? "" : "s"} · not saved`;
+    : isUnsaved
+      ? mine.recoveredFrom && !mine.workPath
+        ? `${history?.steps ? changes : "No changes"} · recovered, not saved`
+        : `${changes} · not saved`
+      : !history?.dirty
+        ? "No changes"
+        : `${changes} · saved in ${nameOf(mine.workPath ?? "")}`;
   const mineName = mine ? (mine.isNew ? "New Set" : mine.summary.name) : null;
   const mineBank = mine ? currentBank(mine) : null;
   const mineEditable = !!mine && isFileCategory(mine.category);
@@ -644,9 +778,9 @@ export default function App() {
           { label: "Open set…", shortcut: "Ctrl+O", onClick: () => openMine() },
           { label: "Open work…", shortcut: "Ctrl+Shift+O", onClick: () => openSavedWork() },
           "separator",
-          { label: "Save work", shortcut: "Ctrl+S", disabled: !mine || !history?.dirty, onClick: () => save() },
+          { label: "Save work", shortcut: "Ctrl+S", disabled: !canSave, onClick: () => save() },
           { label: "Save work as…", shortcut: "Ctrl+Shift+S", disabled: !mine, onClick: () => save(true) },
-          { label: "Export as new set…", shortcut: "Ctrl+E", disabled: !mine, onClick: () => setDialog({ kind: "export" }) },
+          { label: "Export as new set…", shortcut: "Ctrl+E", disabled: !mine, onClick: () => mine && setDialog({ kind: "export", handle: mine.handle }) },
           ...(recent.length ? (["separator"] as MenuItem[]) : []),
           ...recent.slice(0, 8).map((path, i): MenuItem => ({ label: `${i + 1}  ${nameOf(path)}`, shortcut: folderOf(path), onClick: () => openMine(path) })),
           "separator",
@@ -657,7 +791,7 @@ export default function App() {
           { label: history?.undo ? `Undo ${history.undo}` : "Undo", shortcut: "Ctrl+Z", disabled: !history?.undo, onClick: () => step("undo") },
           { label: history?.redo ? `Redo ${history.redo}` : "Redo", shortcut: "Ctrl+Y", disabled: !history?.redo, onClick: () => step("redo") },
           "separator",
-          { label: "Rename…", shortcut: "F2", disabled: !mineEditable || sel.length !== 1, onClick: () => startRename(sel[0]) },
+          { label: "Rename…", shortcut: "F2", disabled: !mineEditable || sel.length !== 1, onClick: () => mine && startRename(mine.handle, sel[0]) },
           { label: "Delete", shortcut: "Del", disabled: sel.length === 0, onClick: () => remove(false) },
           { label: "Delete with what only it uses", shortcut: "Shift+Del", disabled: sel.length === 0, onClick: () => remove(true) },
           "separator",
@@ -682,12 +816,12 @@ export default function App() {
       case "Tools":
         return [
           { label: "Copy from another set…", onClick: () => openSource() },
-          { label: "Clean up…", disabled: !mine, onClick: () => setDialog({ kind: "cleanup" }) },
+          { label: "Clean up…", disabled: !mine, onClick: () => mine && setDialog({ kind: "cleanup", handle: mine.handle }) },
           "separator",
-          { label: "New bank…", disabled: !mineEditable, onClick: () => mine && setDialog({ kind: "bank", category: mine.category, bank: null }) },
-          { label: "Rename bank…", disabled: !mineEditable || !mineBank?.folder, onClick: () => mine && mineBank && setDialog({ kind: "bank", category: mine.category, bank: mineBank }) },
-          { label: "Numbering…", disabled: !mineEditable || !mineBank?.folder, onClick: () => mineBank && setDialog({ kind: "numbering", bank: mineBank }) },
-          { label: "Delete bank", disabled: !mineEditable || !mineBank?.folder || mineBank.count > 0, onClick: () => mineBank && run({ type: "delete_bank", bank: mineBank.folder }).catch((e) => say(errorText(e), true)) },
+          { label: "New bank…", disabled: !mineEditable, onClick: () => mine && setDialog({ kind: "bank", handle: mine.handle, category: mine.category, bank: null }) },
+          { label: "Rename bank…", disabled: !mineEditable || !mineBank?.folder, onClick: () => mine && mineBank && setDialog({ kind: "bank", handle: mine.handle, category: mine.category, bank: mineBank }) },
+          { label: "Numbering…", disabled: !mineEditable || !mineBank?.folder, onClick: () => mine && mineBank && setDialog({ kind: "numbering", handle: mine.handle, bank: mineBank }) },
+          { label: "Delete bank", disabled: !mineEditable || !mineBank?.folder || mineBank.count > 0, onClick: () => mine && mineBank && run(mine.handle, { type: "delete_bank", bank: mineBank.folder }).catch((e) => say(errorText(e), true)) },
         ];
       default:
         return [
@@ -728,7 +862,7 @@ export default function App() {
       <div className="toolbar" role="toolbar" aria-label="Toolbar">
         <Tool icon="new" label="New" hint="New set (Ctrl+N)" onClick={create} />
         <Tool icon="open" label="Open" hint="Open set (Ctrl+O)" onClick={() => openMine()} />
-        <Tool icon="save" label="Save" hint={mine?.workPath ? `Your work is saved in ${mine.workPath} as you go (Ctrl+S)` : "Save your work so far, to carry on later (Ctrl+S). Nothing is exported yet."} onClick={() => save()} disabled={!mine || !history?.dirty} />
+        <Tool icon="save" label="Save" hint={mine?.workPath ? (isUnsaved ? `Your last change is not in ${mine.workPath} yet. Save it (Ctrl+S)` : `Your work is saved in ${mine.workPath} as you go (Ctrl+S)`) : "Save your work so far, to carry on later (Ctrl+S). Nothing is exported yet."} onClick={() => save()} disabled={!canSave} />
         <span className="tool-sep" />
         <Tool icon="undo" hint={history?.undo ? `Undo: ${history.undo} (Ctrl+Z)` : "Nothing to undo"} onClick={() => step("undo")} disabled={!history?.undo} />
         <Tool icon="redo" hint={history?.redo ? `Redo: ${history.redo} (Ctrl+Y)` : "Nothing to redo"} onClick={() => step("redo")} disabled={!history?.redo} />
@@ -736,8 +870,8 @@ export default function App() {
         <button className={`tool${source ? " on" : ""}`} aria-haspopup="menu" title="Open another set in its own window and copy from it" onClick={(e) => copyFromMenu(e.currentTarget)}>
           <ToolIcon name="copyFrom" /><span>Copy from set</span><span className="caret">▾</span>
         </button>
-        <Tool icon="clean" label="Clean up" hint="Remove unused samples and sounds, and repair the set; nothing is written until you export" onClick={() => setDialog({ kind: "cleanup" })} disabled={!mine} />
-        <Tool icon="export" label="Export set" hint="Review the plan and write your work as a new set folder for the keyboard (Ctrl+E). The set you started from is never changed." onClick={() => setDialog({ kind: "export" })} disabled={!mine} />
+        <Tool icon="clean" label="Clean up" hint="Remove unused samples and sounds, and repair the set; nothing is written until you export" onClick={() => mine && setDialog({ kind: "cleanup", handle: mine.handle })} disabled={!mine} />
+        <Tool icon="export" label="Export set" hint="Review the plan and write your work as a new set folder for the keyboard (Ctrl+E). The set you started from is never changed." onClick={() => mine && setDialog({ kind: "export", handle: mine.handle })} disabled={!mine} />
         <span className="spacer" />
         <div className="search">
           <label className="searchbox">
@@ -795,10 +929,10 @@ export default function App() {
           onNew={create}
           recent={recent}
           onOpenPath={(path) => openMine(path)}
-          onRename={startRename}
-          onNumbering={(bank) => setDialog({ kind: "numbering", bank })}
-          onBankName={(category, bank) => setDialog({ kind: "bank", category, bank })}
-          onDeleteBank={(bank) => run({ type: "delete_bank", bank: bank.folder }).catch((e) => say(errorText(e), true))}
+          onRename={(id) => mine && startRename(mine.handle, id)}
+          onNumbering={(bank) => mine && setDialog({ kind: "numbering", handle: mine.handle, bank })}
+          onBankName={(category, bank) => mine && setDialog({ kind: "bank", handle: mine.handle, category, bank })}
+          onDeleteBank={(bank) => mine && run(mine.handle, { type: "delete_bank", bank: bank.folder }).catch((e) => say(errorText(e), true))}
           onDetails={() => showDock("properties")}
           onDelete={remove}
         />
@@ -855,7 +989,7 @@ export default function App() {
       </div>
       <footer className="statusbar">
         <span className={message?.error ? "status-text error-text" : "status-text"} title={status} role="status">{status}</span>
-        <span className={`status-cell${mine && history?.dirty && unsaved(mine) ? " unsaved" : ""}`}>{workState || "No set open"}</span>
+        <span className={`status-cell${isUnsaved ? " unsaved" : ""}`}>{workState || "No set open"}</span>
         <span className="status-cell">
           {(mine ?? shown)?.summary.memory.filter((m) => ["multisamples", "pcm_files"].includes(m.key)).map((m) => `${m.label} ${formatCount(m.used)}${m.max ? ` of ${formatCount(m.max)}` : ""}`).join("   ·   ")}
         </span>
@@ -879,14 +1013,14 @@ export default function App() {
       )}
 
       {dialog?.kind === "rename" && mine && (
-        <RenameDialog name={dialog.name} onClose={() => setDialog(null)} onRename={(name) => run({ type: "rename", item: dialog.id, name })} />
+        <RenameDialog name={dialog.name} onClose={() => setDialog(null)} onRename={(name) => run(dialog.handle, { type: "rename", item: dialog.id, name })} />
       )}
       {dialog?.kind === "numbering" && mine && (
         <NumberingDialog
           bank={dialog.bank}
           current={mine.summary.numbering[dialog.bank.folder]}
           onClose={() => setDialog(null)}
-          onApply={(numbering) => run({ type: "number_bank", bank: dialog.bank.folder, numbering })}
+          onApply={(numbering) => run(dialog.handle, { type: "number_bank", bank: dialog.bank.folder, numbering })}
         />
       )}
       {dialog?.kind === "bank" && mine && (
@@ -896,33 +1030,47 @@ export default function App() {
           action={dialog.bank ? "Rename" : "Create"}
           name={dialog.bank?.name ?? ""}
           onClose={() => setDialog(null)}
-          onRename={(name) => run(dialog.bank ? { type: "rename_bank", bank: dialog.bank.folder, name } : { type: "new_bank", category: dialog.category, name })}
+          onRename={(name) => run(dialog.handle, dialog.bank ? { type: "rename_bank", bank: dialog.bank.folder, name } : { type: "new_bank", category: dialog.category, name })}
         />
       )}
       {dialog?.kind === "cleanup" && mine && (
         <CleanupDialog
-          handle={mine.handle}
+          handle={dialog.handle}
           summary={mine.summary}
           onClose={() => setDialog(null)}
           onApply={async (commands) => {
             for (const command of commands) {
               // a step that changes nothing (already chosen, nothing to remove) is not an error here
-              await run(command, command.type === "delete" ? [] : undefined).catch((e) => {
+              await run(dialog.handle, command, command.type === "delete" ? [] : undefined).catch((e) => {
                 if (!errorText(e).includes("changes nothing")) throw e;
               });
             }
           }}
         />
       )}
+      {dialog?.kind === "recovered" && mine && (
+        <RecoveredDialog file={dialog.file} partial={dialog.partial} onClose={() => setDialog(null)} onSave={() => { setDialog(null); save(true); }} />
+      )}
       {dialog?.kind === "export" && mine && (
         <SaveDialog
-          handle={mine.handle}
+          version={mine.version}
           root={mine.summary.root}
           suggested={mine.isNew ? `${folderOf(mine.workPath ?? source?.summary.root ?? recent[0] ?? "D:\\Sets\\x")}\\${mine.workPath ? nameOf(mine.workPath).replace(/\.pa5xwork$/i, "") : "New Set"}.KST` : undefined}
+          onPlan={() => edits.run(async () => {
+            stillMine(dialog.handle);
+            return getPlan(dialog.handle);
+          })}
+          onExport={(dest) => edits.run(async () => {
+            stillMine(dialog.handle);
+            const work = panesRef.current[MINE];
+            const report = await saveAs(dialog.handle, dest);
+            exportedRef.current = work;
+            return report;
+          })}
           onClose={() => setDialog(null)}
           onOpenSaved={(dest) => {
             setDialog(null);
-            openMine(dest, true);
+            openMine(dest, exportedRef.current); // what was exported is safe; anything done since is asked about
           }}
         />
       )}

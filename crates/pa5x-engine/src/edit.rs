@@ -18,7 +18,7 @@
 
 use crate::import;
 use crate::index::{percent_decode, NodeRef, SetIndex, SoundItem, TreeItem};
-use crate::scan::{FileSig, TreeKind};
+use crate::scan::{classify, FileClass, FileSig, TreeKind};
 use crate::view::Category;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -148,6 +148,7 @@ pub struct EditState {
 pub struct Pool<'a> {
     pub src: &'a SetIndex,
     pub donors: &'a [Arc<SetIndex>],
+    pub(crate) comparisons: &'a import::Comparisons,
 }
 
 impl<'a> Pool<'a> {
@@ -1062,6 +1063,15 @@ pub fn apply(cmd: &Command, pool: &Pool<'_>, cur: &SetIndex, st: &mut EditState)
                 }
             }
             if *dependents {
+                import::check_zone_order(src)?;
+            }
+            if *dependents && !trees.is_empty() {
+                for (file, _) in &src.unreadable {
+                    let rel = &src.files[*file].rel;
+                    if matches!(classify(rel), FileClass::Tree(TreeKind::Style | TreeKind::KeyboardSet | TreeKind::Pad)) {
+                        return Err(format!("{rel} could not be read. Repair it or delete without dependents so its sounds are kept."));
+                    }
+                }
                 // the sounds only the deleted files select
                 for &i in &trees {
                     for e in cur.uses_of(NodeRef::File(i)) {
@@ -1103,6 +1113,9 @@ pub fn apply(cmd: &Command, pool: &Pool<'_>, cur: &SetIndex, st: &mut EditState)
             }
         }
         Command::Cleanup { unlinked, unassigned } => {
+            if *unlinked || *unassigned {
+                import::check_pruning(pool)?;
+            }
             if (*unlinked || *unassigned) && src.has_encrypted() {
                 return Err("This set holds encrypted MG content. What encrypted sounds use can't be read, so removing samples that look unused could break them: sample cleanup is off for this set".into());
             }
@@ -1120,6 +1133,9 @@ pub fn apply(cmd: &Command, pool: &Pool<'_>, cur: &SetIndex, st: &mut EditState)
                 return Err("The set these items come from is not open".into());
             }
             let from = if *set == 0 { cur } else { pool.set(*set) };
+            if *set != 0 {
+                import::check_donor(from, items)?;
+            }
             let (mut trees, mut sounds) = (Vec::new(), Vec::new());
             for id in items {
                 match from.parse_id(id) {
@@ -1197,7 +1213,7 @@ pub fn derive(pool: &Pool<'_>, st: &EditState) -> SetIndex {
     let mut kmp_file = src.kmp_file;
     if !layout.is_noop() {
         let (k, p) = import::view(&layout, pool, &mut kmp_file, &mut files);
-        pcm_by_id = Arc::new(import::pcm_lookup(&p));
+        pcm_by_id = Arc::new(import::pcm_lookup_for_samples(&p, &k.samples));
         (kmp, pcm_files) = (Arc::new(k), Arc::new(p));
     }
     // a sound's multisamples and drum samples, by their new numbers
@@ -1415,7 +1431,10 @@ pub fn diff(pool: &Pool<'_>, a: &EditState, b: &EditState) -> Vec<Change> {
     let (xa, xb) = (ya.merge, yb.merge);
     let count = |m: &import::Merge| (m.multisamples.len(), m.drum_samples.len(), m.samples.len());
     if count(&xa) != count(&xb) || xa.reused != xb.reused {
-        let bytes: u64 = xb.samples.iter().filter_map(|&(set, s)| pool.set(set).sample_payload(s as usize)).sum();
+        let bytes: u64 = xb.files.iter().flat_map(|(_, list)| list).filter_map(|&i| {
+            let (set, s) = xb.samples[i];
+            pool.set(set).sample_payload(s as usize)
+        }).sum();
         let mut text = format!(
             "Samples to copy: {} multisample(s), {} drum sample(s), {} sample(s) ({:.1} MB) into {} new PCM file(s)",
             xb.multisamples.len(),
@@ -1526,6 +1545,7 @@ pub struct Workspace {
     pub current: Arc<SetIndex>,
     /// Other sets items were imported from, as they are on disk. Set number = position + 1.
     donors: Vec<Arc<SetIndex>>,
+    comparisons: import::Comparisons,
     initial: EditState,
     state: EditState,
     undo: Vec<Step>,
@@ -1536,7 +1556,7 @@ impl Workspace {
     pub fn new(source: SetIndex) -> Self {
         let source = Arc::new(source);
         let initial = EditState::from_source(&source);
-        Workspace { current: Arc::clone(&source), source, donors: Vec::new(), state: initial.clone(), initial, undo: Vec::new(), redo: Vec::new() }
+        Workspace { current: Arc::clone(&source), source, donors: Vec::new(), comparisons: Default::default(), state: initial.clone(), initial, undo: Vec::new(), redo: Vec::new() }
     }
 
     pub fn state(&self) -> &EditState {
@@ -1548,7 +1568,7 @@ impl Workspace {
     }
 
     pub fn pool(&self) -> Pool<'_> {
-        Pool { src: &self.source, donors: &self.donors }
+        Pool { src: &self.source, donors: &self.donors, comparisons: &self.comparisons }
     }
 
     /// Make another set (as it is on disk) available to import from. Returns its set number for

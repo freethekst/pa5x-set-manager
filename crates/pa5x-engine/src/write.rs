@@ -8,8 +8,8 @@
 //!   bank gets new directory entries for the sounds that moved, a bank's `metadir.json` is
 //!   rewritten when its order or a name in it changed;
 //! - the write is atomic, like the keyboard's own save: everything goes into a temporary folder
-//!   next to the destination, which is renamed at the end;
-//! - the result is opened again and compared with what the plan promised.
+//!   next to the destination, which is renamed only after verification;
+//! - the staged result is opened again and compared with what the plan promised.
 
 use crate::edit::{editable, kind_top, set_name, Change, EditState, Pool, Workspace};
 use crate::import;
@@ -391,7 +391,7 @@ pub fn tasks(ws: &Workspace) -> Result<Vec<Task>, String> {
     }
     if !layout.dead_audio.is_empty() {
         for pcm in src.pcm_files.iter() {
-            let dead = pcm.scan.entries.iter().filter(|e| e.sample_id.is_some_and(|id| layout.dead_audio.contains(&id))).count();
+            let dead = pcm.scan.entries.iter().filter(|e| layout.drops(e)).count();
             if dead > 0 {
                 handled.insert(pcm.file);
                 if dead < pcm.scan.entries.len() {
@@ -699,6 +699,32 @@ fn sibling(dest: &Path, suffix: &str) -> PathBuf {
     dest.with_file_name(name)
 }
 
+fn create_staging(dest: &Path) -> Result<PathBuf, String> {
+    for n in 0u64.. {
+        let path = sibling(dest, &format!(".writing-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    unreachable!()
+}
+
+/// Deleted imports can still be in the undo history. Only live items supply export data.
+fn check_inputs(pool: &Pool<'_>, st: &EditState) -> Result<(), String> {
+    pool.src.check_unchanged()?;
+    let mut used = HashSet::from([0]);
+    let trees = st.banks.iter().flat_map(|b| &b.items).map(|&t| pool.tree_home(st, t).0);
+    let sounds = st.slots.iter().flatten().flatten().map(|s| pool.sound_home(st, s.sound).0);
+    for set in trees.chain(sounds) {
+        if used.insert(set) {
+            pool.set(set).check_unchanged()?;
+        }
+    }
+    Ok(())
+}
+
 /// Write the edited set to `dest`, which must not exist yet.
 pub fn save_as(ws: &Workspace, dest: &Path, opts: &SaveOptions) -> Result<SaveReport, String> {
     let src = &*ws.source;
@@ -719,11 +745,14 @@ pub fn save_as(ws: &Workspace, dest: &Path, opts: &SaveOptions) -> Result<SaveRe
     if pool.donors.iter().any(|d| parent_root.starts_with(canonical(&d.root))) {
         return Err("the new set cannot be saved inside a set it imports from".into());
     }
+    check_inputs(&pool, ws.state())?;
     let errors = new_errors(ws);
     if let Some(first) = errors.first() {
         return Err(format!("the edits would create {} error(s); first: {first}", errors.len()));
     }
-    let mut list = tasks(ws)?;
+    // A changed input can also cause a read or parse failure before verification.
+    let input_error = |e| check_inputs(&pool, ws.state()).err().unwrap_or(e);
+    let mut list = tasks(ws).map_err(input_error)?;
     let layout = import::layout(&pool, ws.state());
     if let Some(only) = &opts.only {
         list.retain(|t| only.iter().any(|prefix| t.to().starts_with(prefix.as_str())));
@@ -732,10 +761,8 @@ pub fn save_as(ws: &Workspace, dest: &Path, opts: &SaveOptions) -> Result<SaveRe
         }
     }
 
-    let tmp = sibling(dest, ".writing");
-    if tmp.exists() {
-        std::fs::remove_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    }
+    let tmp = create_staging(dest)?;
+    let reject = |why: String| format!("{why} The folder was kept as {} for inspection; do not load it.", tmp.display());
     let result = (|| -> Result<(usize, usize, u64), String> {
         let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
         let mut dirs: HashSet<PathBuf> = list.iter().filter_map(|t| tmp.join(t.to()).parent().map(Path::to_path_buf)).collect();
@@ -747,7 +774,6 @@ pub fn save_as(ws: &Workspace, dest: &Path, opts: &SaveOptions) -> Result<SaveRe
         if opts.only.is_none() {
             dirs.extend(ws.state().banks.iter().filter(|b| !b.deleted).map(|b| tmp.join(&b.folder)));
         }
-        dirs.insert(tmp.clone());
         for d in &dirs {
             std::fs::create_dir_all(d).map_err(|e| io(d, e))?;
         }
@@ -772,38 +798,44 @@ pub fn save_as(ws: &Workspace, dest: &Path, opts: &SaveOptions) -> Result<SaveRe
                 copied += 1;
             }
         }
-        std::fs::rename(&tmp, dest).map_err(|e| io(dest, e))?;
         Ok((copied, written, total))
     })();
-    let (files_copied, files_rewritten, bytes) = match result {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp); // an interrupted save leaves nothing behind
-            return Err(e);
+    let (files_copied, files_rewritten, bytes) = result.map_err(|mut cause| {
+        if let Err(e) = std::fs::remove_dir_all(&tmp) {
+            cause.push_str(&format!(". Could not remove the partial copy at {}: {e}", tmp.display()));
         }
-    };
+        if let Err(e) = check_inputs(&pool, ws.state()) {
+            cause.push_str(&format!(". {e}"));
+        }
+        cause
+    })?;
     let write_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     // open what was written and hold it against the plan
     let verify = Instant::now();
-    let reject = |why: String| -> String {
-        let failed = sibling(dest, ".failed");
-        let _ = std::fs::remove_dir_all(&failed);
-        match std::fs::rename(dest, &failed) {
-            Ok(()) => format!("{why} The folder was kept as {} for inspection; do not load it.", failed.display()),
-            Err(_) => format!("{why} Do not load {}.", dest.display()),
-        }
-    };
-    let (written, _) = match open_set(dest, &OpenOptions { use_cache: false, cache_dir: None }) {
-        Ok(w) => w,
-        Err(e) => return Err(reject(format!("The new set could not be opened again: {e}."))),
-    };
+    let (written, _) = open_set(&tmp, &OpenOptions { use_cache: false, cache_dir: None })
+        .map_err(|e| reject(input_error(format!("The new set could not be opened again: {e}."))))?;
     let mut differences = compare(&ws.current, &written, opts.only.is_some());
     if written.files.len() != list.len() {
         differences.push(format!("{} files are in the new set, {} were planned", written.files.len(), list.len()));
     }
+    check_inputs(&pool, ws.state()).map_err(&reject)?;
     if !differences.is_empty() {
         return Err(reject(format!("The new set does not match the plan ({} difference(s)); first: {}.", differences.len(), differences[0])));
+    }
+    // Explorer and virus scanners may briefly hold a handle without FILE_SHARE_DELETE.
+    let verified = |cause| format!("The set was written and verified at {}. Could not rename it to {} ({cause}). You can rename it by hand.", tmp.display(), dest.display());
+    for attempt in 0..=10 {
+        match std::fs::symlink_metadata(dest) {
+            Ok(_) => return Err(verified("destination already exists".to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(verified(e.to_string())),
+        }
+        match std::fs::rename(&tmp, dest) {
+            Ok(()) => break,
+            Err(e) if attempt == 10 => return Err(verified(e.to_string())),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
     }
     Ok(SaveReport { dest: dest.to_string_lossy().into_owned(), files_copied, files_rewritten, bytes, write_ms, verify_ms: verify.elapsed().as_secs_f64() * 1000.0 })
 }

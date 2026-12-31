@@ -2,8 +2,8 @@
 //! bring along, where their audio goes, and the `RAM.KMP` / `RAMnn.PCM` files that hold them.
 //!
 //! **Minimal copy.** IDs are the identity of sample data (they are what sounds and multisamples
-//! find each other by), so anything whose 8-byte ID is already in the set is reused, never copied
-//! a second time. Only what the imported sounds reach is copied; nothing already in the set moves:
+//! find each other by). A matching 8-byte ID can be reused only if the content agrees.
+//! Only what the imported sounds reach is copied; nothing already in the set moves:
 //! records are appended to the tables of `RAM.KMP`, and the audio goes into new `RAMnn.PCM` files.
 //! Existing PCM files are never rewritten.
 //!
@@ -13,13 +13,14 @@
 //! The merge is computed from the edit state alone, in a fixed order, so the edited view
 //! ([`crate::edit::derive`]) and the writer agree on every index.
 
-use crate::edit::{EditState, Pool};
-use crate::index::{PcmFile, PcmLoc, SetIndex};
-use crate::scan::{DrumSampleScan, FileSig, KmpScan, KorfInfo, MultisampleScan, PcmFileScan};
+use crate::edit::{EditState, ForeignSound, Pool};
+use crate::index::{NodeRef, PcmFile, PcmLoc, SetIndex};
+use crate::scan::{classify, DrumSampleScan, FileClass, FileSig, KmpScan, KorfInfo, MultisampleScan, PcmEntryScan, PcmFileScan};
 use pa5x_format::kmp::{self, Kmp};
 use pa5x_format::korf::{tag, Entry, KorfFile};
 use pa5x_format::latin1_encode;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
 
 pub use crate::edit::set_name;
 
@@ -61,11 +62,276 @@ pub fn pcm_rel(number: u32) -> String {
     format!("PCM/RAM{number:02}.PCM")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Record {
+    Multi,
+    Drum,
+    Sample,
+    OrphanAudio,
+}
+
+// Set numbers are stable within a workspace, even across undo and redo. Only
+// completed comparisons survive this call. An I/O failure can always be retried.
+type Pair = (Record, Foreign, Foreign);
+type Results = HashMap<Pair, Result<(), String>>;
+
+#[derive(Default)]
+pub(crate) struct Comparisons {
+    results: Mutex<Results>,
+    // Set number → multisamples whose keymaps reach outside their own zones.
+    bad_keymaps: Mutex<HashMap<usize, Vec<u32>>>,
+}
+
+enum SampleMap {
+    Current(Kmp),
+    Older(kmp::KmpV5),
+}
+
+fn read_map(set: &SetIndex) -> Result<SampleMap, String> {
+    let (bytes, rel) = kmp_of(set)?.ok_or("Missing RAM.KMP")?;
+    let file = KorfFile::parse(&bytes).map_err(|e| format!("{rel}: {e}"))?;
+    let entry = file.entries.first().ok_or("RAM.KMP: missing map")?;
+    let raw = entry.data().map_err(|e| format!("{rel}: {e}"))?;
+    match entry.chunk_id[1] {
+        5 => kmp::KmpV5::parse(&raw).map(SampleMap::Older),
+        _ => Kmp::parse(&raw).map(SampleMap::Current),
+    }.map_err(|e| format!("{rel}: {e}"))
+}
+
+/// The scan lacks keymaps. Keep only the invalid indices, sharing the first
+/// read with collision checks. Failed reads leave no cache entry.
+fn check_keymaps(pool: &Pool<'_>, n: usize, maps: &mut HashMap<usize, SampleMap>, needed: impl Fn(u32) -> bool) -> Result<(), String> {
+    let set = pool.set(n);
+    let ms = &set.kmp.multisamples;
+    if ms.is_empty() {
+        return Ok(());
+    }
+    let mut cache = pool.comparisons.bad_keymaps.lock().unwrap_or_else(|e| e.into_inner());
+    if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(n) {
+        let map = read_map(set)?;
+        let count = match &map {
+            SampleMap::Current(k) => k.multisamples.len(),
+            SampleMap::Older(k) => k.multisamples.len(),
+        };
+        if count != ms.len() {
+            return Err(format!("RAM.KMP in {} changed. Save your work and reopen the set.", set_name(set)));
+        }
+        let mut bad = Vec::new();
+        for i in 0..count {
+            let (range, required) = match &map {
+                SampleMap::Current(k) => (k.ms_zone_range(i), k.ms_keymap_zone_count(i)),
+                SampleMap::Older(k) => {
+                    let keys = &k.multisamples[i][28..156];
+                    let required = keys.iter().filter(|&&x| x != 0xff).max().map_or(0, |&x| x as usize + 1);
+                    (k.ms_zone_range(i), required)
+                }
+            };
+            if range.end > set.kmp.zones.len() || required > range.len() {
+                bad.push(i as u32);
+            }
+        }
+        maps.insert(n, map);
+        entry.insert(bad);
+    }
+    if let Some(&i) = cache[&n].iter().find(|&&i| needed(i)) {
+        return Err(format!("RAM.KMP in {}: the keymap of multisample \"{}\" (#{i}) reaches outside its zones. Repair the map before using or removing samples.", set_name(set), ms[i as usize].name.trim()));
+    }
+    Ok(())
+}
+
+/// Compare playback parameters and resolve local indices to IDs. The scan omits
+/// keymaps, zone parameters and most of the sample record.
+fn mapping(k: &SampleMap, kind: Record, i: usize) -> Result<(Vec<u8>, Vec<Option<[u8; 8]>>), String> {
+    let sample = |s: Option<u32>| s.map(|s| {
+        let s = s as usize;
+        match k {
+            SampleMap::Current(k) => k.samples.get(s).map(|_| k.sample_pcm_id(s)),
+            SampleMap::Older(k) => k.samples.get(s).map(|_| k.sample_pcm_id(s)),
+        }.ok_or("RAM.KMP: missing sample in mapping")
+    }).transpose();
+    let mut ids = Vec::new();
+    let mut params = Vec::new();
+    match (kind, k) {
+        (Record::Multi, SampleMap::Current(k)) => {
+            let rec = k.multisamples.get(i).ok_or("RAM.KMP: missing multisample")?;
+            params.extend_from_slice(&rec[24..34]); // omit the name and absolute first zone
+            params.extend_from_slice(&rec[36..]);
+            let range = k.ms_zone_range(i);
+            k.zones.get(range.clone()).ok_or("RAM.KMP: invalid zone range")?;
+            for z in range {
+                ids.push(sample(k.zone_sample(z))?);
+                params.extend_from_slice(&k.zones[z][4..]);
+            }
+        }
+        (Record::Multi, SampleMap::Older(k)) => {
+            let rec = k.multisamples.get(i).ok_or("RAM.KMP: missing multisample")?;
+            params.extend_from_slice(&rec[..2]);
+            params.extend_from_slice(&rec[28..]);
+            let range = k.ms_zone_range(i);
+            k.zones.get(range.clone()).ok_or("RAM.KMP: invalid zone range")?;
+            for z in range {
+                ids.push(sample(k.zone_sample(z))?);
+                params.extend_from_slice(&k.zones[z][2..]);
+            }
+        }
+        (Record::Drum, SampleMap::Current(k)) => {
+            params.extend_from_slice(k.drums.get(i).ok_or("RAM.KMP: missing drum sample")?);
+            params[..24].fill(0);
+            params[112] = 0; // keyboard marker, not the drum family at 113
+            for (offset, s) in kmp::DRUM_REFS.into_iter().zip(k.drum_sample_refs(i)) {
+                ids.push(sample(s)?);
+                params[offset..offset + 4].fill(0);
+            }
+        }
+        (Record::Drum, SampleMap::Older(k)) => {
+            let d = k.drums.get(i).ok_or("RAM.KMP: missing drum sample")?;
+            params.extend_from_slice(&d[4..8]);
+            params.extend_from_slice(&d[24..40]);
+            for s in k.drum_sample_refs(i) {
+                ids.push(sample(s)?);
+            }
+        }
+        (Record::Sample, SampleMap::Current(k)) => {
+            let s = k.samples.get(i).ok_or("RAM.KMP: missing sample")?;
+            params.extend_from_slice(&s[..67]);
+            params.extend_from_slice(&s[117..]);
+            params[4] &= !0x08; // Play from Preload Buffer is a memory setting
+        }
+        (Record::Sample, SampleMap::Older(k)) => {
+            let s = k.samples.get(i).ok_or("RAM.KMP: missing sample")?;
+            params.extend_from_slice(&s[..80]);
+            params.extend_from_slice(&s[106..]);
+        }
+        (Record::OrphanAudio, _) => unreachable!(),
+    }
+    Ok((params, ids))
+}
+
+/// Map and parse each required PCM file once. Payloads borrow these local maps,
+/// so neither the audio nor an open file handle is retained by the workspace.
+fn check_audio(pool: &Pool<'_>, pairs: &[Pair], cache: &mut Results) -> Result<(), String> {
+    let mut maps = BTreeMap::new();
+    for &(_, a, b) in pairs {
+        let id = pool.set(b.0).kmp.samples[b.1 as usize].pcm_id;
+        for n in [a.0, b.0] {
+            let set = pool.set(n);
+            let Some(loc) = set.pcm_by_id.get(&id) else {
+                // A failed scan is not evidence that this sample is silent.
+                if let Some((i, _)) = set.unreadable.iter().find(|(i, _)| classify(&set.files[*i].rel) == FileClass::Pcm) {
+                    return Err(format!("Cannot compare audio: {} in {} was unreadable.", set.files[*i].rel, set_name(set)));
+                }
+                continue;
+            };
+            let pcm = &set.pcm_files[loc.file as usize];
+            let rel = &set.files[pcm.file].rel;
+            let scan = &pcm.scan.entries[loc.entry as usize];
+            if scan.encrypted || !scan.is_sample || scan.header_error.is_some() {
+                return Err(format!("{rel}: cannot compare encrypted or invalid audio"));
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = maps.entry((n, loc.file)) {
+                let file = std::fs::File::open(set.root.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+                // SAFETY: read-only mapping of a source file, dropped before returning.
+                let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("{rel}: {e}"))?;
+                entry.insert((rel, map));
+            }
+        }
+    }
+    let parsed: HashMap<_, _> = maps.iter().map(|(&key, (rel, map))| {
+        KorfFile::parse(map).map(|f| (key, f)).map_err(|e| format!("{rel}: {e}"))
+    }).collect::<Result<_, _>>()?;
+    let audio = |n: usize, id: &[u8; 8]| -> Result<Option<&[u8]>, String> {
+        let set = pool.set(n);
+        let Some(loc) = set.pcm_by_id.get(id) else { return Ok(None) };
+        let pcm = &set.pcm_files[loc.file as usize];
+        let len = pcm.scan.entries[loc.entry as usize].payload_len;
+        let entry = parsed[&(n, loc.file)].entries.get(loc.entry as usize)
+            .filter(|e| !e.encrypted() && e.field(tag::SAMPLE_ID) == Some(&id[..]) && e.payload.len() == len as usize)
+            .ok_or_else(|| format!("{}: cannot find the expected audio. Reopen the set.", set.files[pcm.file].rel))?;
+        Ok(Some(entry.payload.as_ref()))
+    };
+    for &pair @ (_, a, b) in pairs {
+        let rec = &pool.set(b.0).kmp.samples[b.1 as usize];
+        let same = audio(a.0, &rec.pcm_id)? == audio(b.0, &rec.pcm_id)?;
+        let result = if same { Ok(()) } else {
+            Err(format!("Sample \"{}\" has the same ID in {} and {} but different audio.", rec.name.trim(), set_name(pool.set(a.0)), set_name(pool.set(b.0))))
+        };
+        cache.insert(pair, result.clone());
+        result?;
+    }
+    Ok(())
+}
+
+fn check_collisions(pool: &Pool<'_>, m: &Merge) -> Result<(), String> {
+    let mut maps = HashMap::new();
+    for n in m.ms_map.keys().map(|&(n, _)| n).collect::<BTreeSet<_>>() {
+        check_keymaps(pool, n, &mut maps, |i| m.ms_map.contains_key(&(n, i)))?;
+    }
+    let mut get = |kind, (set, i): Foreign| {
+        if let std::collections::hash_map::Entry::Vacant(entry) = maps.entry(set) {
+            entry.insert(read_map(pool.set(set))?);
+        }
+        mapping(&maps[&set], kind, i as usize)
+    };
+    let mut pairs = Vec::new();
+    let src = &pool.src.kmp;
+    for (kind, indices, own, added) in [
+        (Record::Multi, &m.ms_map, src.multisamples.len(), &m.multisamples),
+        (Record::Drum, &m.drum_map, src.drum_samples.len(), &m.drum_samples),
+        (Record::Sample, &m.sample_map, src.samples.len(), &m.samples),
+    ] {
+        for (&from, &to) in indices {
+            let existing = (to as usize).checked_sub(own).map_or((0, to), |i| added[i]);
+            if existing != from {
+                // Slot order can change which donor contributes the record.
+                pairs.push((kind, existing.min(from), existing.max(from)));
+            } else if kind == Record::Sample {
+                let id = pool.set(from.0).kmp.samples[from.1 as usize].pcm_id;
+                if let Some(loc) = pool.src.pcm_by_id.get(&id) {
+                    pairs.push((Record::OrphanAudio, (0, loc.file), from));
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let mut cache = pool.comparisons.results.lock().unwrap_or_else(|e| e.into_inner());
+    let mut audio = Vec::new();
+    for pair @ (kind, a, b) in pairs {
+        if let Some(result) = cache.get(&pair) {
+            result.clone()?;
+            continue;
+        }
+        if kind != Record::OrphanAudio && get(kind, a)? != get(kind, b)? {
+            let right = pool.set(b.0);
+            let (what, difference) = match kind {
+                Record::Multi => (format!("Multisample \"{}\"", right.kmp.multisamples[b.1 as usize].name.trim()), "mappings"),
+                Record::Drum => (format!("Drum sample #{}", b.1), "mappings"),
+                Record::Sample => (format!("Sample \"{}\"", right.kmp.samples[b.1 as usize].name.trim()), "parameters"),
+                Record::OrphanAudio => unreachable!(),
+            };
+            let error = format!("{what} has the same ID in {} and {} but incompatible {difference} in RAM.KMP.", set_name(pool.set(a.0)), set_name(right));
+            cache.insert(pair, Err(error.clone()));
+            return Err(error);
+        }
+        if matches!(kind, Record::Sample | Record::OrphanAudio) {
+            audio.push(pair);
+        } else {
+            cache.insert(pair, Ok(()));
+        }
+    }
+    check_audio(pool, &audio, &mut cache)
+}
+
+fn plain_address(src: &SetIndex, id: &[u8; 8]) -> Option<(u8, u8)> {
+    let loc = src.pcm_by_id.get(id)?;
+    let entry = &src.pcm_files[loc.file as usize].scan.entries[loc.entry as usize];
+    if entry.encrypted { None } else { entry.address }
+}
+
 /// What the imported sounds of `st` need copied into the set.
 pub fn merge(pool: &Pool<'_>, st: &EditState) -> Merge {
     let src = pool.src;
     let mut m = Merge::default();
-    if st.foreign.is_empty() {
+    if st.links.is_empty() && st.foreign.is_empty() {
         return m;
     }
     // later records win on a duplicate ID, as when sounds are matched to them
@@ -82,15 +348,6 @@ pub fn merge(pool: &Pool<'_>, st: &EditState) -> Merge {
             return Some(i);
         }
         let i = if let Some(&own) = own_smp.get(&rec.pcm_id) {
-            if let (Some(a), Some(b)) = (src.sample_payload(own as usize), donor.sample_payload(s as usize)) {
-                if a != b {
-                    errors.push(format!(
-                        "Sample \"{}\" has the same ID as \"{}\" in this set but different audio; importing it is not supported yet",
-                        rec.name.trim(),
-                        src.kmp.samples[own as usize].name.trim()
-                    ));
-                }
-            }
             m.reused.2 += 1;
             own
         } else if let Some(&i) = new_smp.get(&rec.pcm_id) {
@@ -108,15 +365,48 @@ pub fn merge(pool: &Pool<'_>, st: &EditState) -> Merge {
         Some(i)
     };
 
+    let held = st.slots.iter().flatten().flatten();
+    let imported = held.clone().filter_map(|s| s.sound.checked_sub(src.sounds.len()).map(|k| st.foreign[k]));
+    // A style may reuse an identical sound without allocating a foreign slot. Its
+    // sample IDs still have to agree with the sound that will play here.
+    let live: HashSet<_> = held.map(|s| s.sound).collect();
+    let twins: HashSet<_> = st.links.iter().filter(|&&(set, d, p)| live.contains(&p) && pool.sound_home(st, p) != (set, d))
+        .map(|&(set, d, _)| (set, d)).collect();
+    let mut linked = Vec::new();
+    if !twins.is_empty() {
+        for &t in st.banks.iter().flat_map(|b| &b.items) {
+            let (set, tree) = pool.tree_home(st, t);
+            if set == 0 { continue; }
+            let donor = pool.set(set);
+            for edge in donor.uses_of(NodeRef::File(tree)) {
+                if let NodeRef::Sound(sound) = donor.node_ref(edge.node) {
+                    if twins.contains(&(set, sound)) {
+                        linked.push(ForeignSound { set, sound });
+                    }
+                }
+            }
+        }
+    }
+    let mut checked = HashSet::new();
     let mut seen: HashSet<(usize, usize)> = HashSet::new();
-    for held in st.slots.iter().flatten().flatten() {
-        let Some(k) = held.sound.checked_sub(src.sounds.len()) else { continue };
-        let f = st.foreign[k];
+    for f in imported.chain(linked) {
         if !seen.insert((f.set, f.sound)) {
             continue;
         }
         let donor = pool.set(f.set);
         let scan = &donor.sounds[f.sound].scan;
+        if scan.multisamples.is_empty() && scan.drum_samples.is_empty() {
+            continue;
+        }
+        if checked.insert(f.set) {
+            if let Err(e) = check_zone_order(donor) {
+                return Merge { errors: vec![e], ..Default::default() };
+            }
+            if src.kmp.older_format != donor.kmp.older_format {
+                let older = if src.kmp.older_format { src } else { donor };
+                return Merge { errors: vec![crate::edit::older_format_message(older)], ..Default::default() };
+            }
+        }
         for &j in &scan.multisamples {
             if m.ms_map.contains_key(&(f.set, j)) {
                 continue;
@@ -131,11 +421,11 @@ pub fn merge(pool: &Pool<'_>, st: &EditState) -> Merge {
                 let i = (src.kmp.multisamples.len() + m.multisamples.len()) as u32;
                 m.multisamples.push((f.set, j));
                 new_ms.insert(rec.id, i);
-                for z in rec.first_zone..rec.end_zone.min(donor.kmp.zones.len() as u32) {
-                    sample(&mut m, f.set, donor.kmp.zones[z as usize], &mut errors);
-                }
                 i
             };
+            for z in rec.first_zone..rec.end_zone.min(donor.kmp.zones.len() as u32) {
+                sample(&mut m, f.set, donor.kmp.zones[z as usize], &mut errors);
+            }
             m.ms_map.insert((f.set, j), i);
         }
         for &d in &scan.drum_samples {
@@ -152,13 +442,44 @@ pub fn merge(pool: &Pool<'_>, st: &EditState) -> Merge {
                 let i = (src.kmp.drum_samples.len() + m.drum_samples.len()) as u32;
                 m.drum_samples.push((f.set, d));
                 new_ds.insert(rec.id, i);
-                for &s in &rec.samples {
-                    sample(&mut m, f.set, s, &mut errors);
-                }
                 i
             };
+            for &s in &rec.samples {
+                sample(&mut m, f.set, s, &mut errors);
+            }
             m.drum_map.insert((f.set, d), i);
         }
+    }
+
+    if !m.is_empty() && src.kmp.older_format {
+        return Merge { errors: vec![crate::edit::older_format_message(src)], ..Default::default() };
+    }
+    if !m.is_empty() || !m.ms_map.is_empty() {
+        if let Err(e) = check_zone_order(src) {
+            return Merge { errors: vec![e], ..Default::default() };
+        }
+    }
+    if let Err(e) = check_collisions(pool, &m) {
+        errors.push(e);
+    }
+
+    // Reuse matching orphan audio only at a free address. Otherwise copy the
+    // donor entry to a new slot, accounting for repairs and earlier imports.
+    m.addresses.resize(m.samples.len(), (0, 0));
+    let mut copy = Vec::new();
+    let mut claimed = None;
+    for (i, &(set, s)) in m.samples.iter().enumerate() {
+        let rec = &pool.set(set).kmp.samples[s as usize];
+        if let Some(address) = plain_address(src, &rec.pcm_id) {
+            let slots = claimed.get_or_insert_with(|| src.kmp.samples.iter().map(|s| {
+                if st.cleanup.sample_addresses { plain_address(src, &s.pcm_id).unwrap_or(s.address) } else { s.address }
+            }).collect::<HashSet<_>>());
+            if slots.insert(address) {
+                m.addresses[i] = address;
+                continue;
+            }
+        }
+        copy.push(i);
     }
 
     // audio: new files only, after the highest number in use, then in the gaps below it. A number
@@ -174,16 +495,17 @@ pub fn merge(pool: &Pool<'_>, st: &EditState) -> Merge {
     let top = used.iter().copied().max().unwrap_or(0);
     let limit = src.model.limits().pcm_files;
     let mut numbers = (top + 1..=limit).chain(1..top).filter(|n| !used.contains(n));
-    for (k, chunk) in (0..m.samples.len()).collect::<Vec<_>>().chunks(PCM_PER_FILE).enumerate() {
+    for (k, chunk) in copy.chunks(PCM_PER_FILE).enumerate() {
         match numbers.next() {
             Some(n) => {
-                m.addresses.extend((0..chunk.len()).map(|slot| ((n - 1) as u8, slot as u8)));
+                for (slot, &i) in chunk.iter().enumerate() {
+                    m.addresses[i] = ((n - 1) as u8, slot as u8);
+                }
                 m.files.push((n, chunk.to_vec()));
             }
             None => {
-                let needed = m.samples.len().div_ceil(PCM_PER_FILE);
+                let needed = copy.len().div_ceil(PCM_PER_FILE);
                 errors.push(format!("The new samples need {needed} more PCM file(s), but only {k} of the keyboard's {limit} file numbers are free"));
-                m.addresses.resize(m.samples.len(), (0, 0));
                 break;
             }
         }
@@ -279,6 +601,102 @@ impl Layout {
     pub fn is_noop(&self) -> bool {
         !self.touches_kmp() && self.dead_audio.is_empty()
     }
+
+    /// Whether an entry of a PCM file of this set is audio that goes. Encrypted MG audio always
+    /// stays, also when a plain entry with the same ID goes.
+    pub(crate) fn drops(&self, e: &PcmEntryScan) -> bool {
+        !e.encrypted && e.sample_id.is_some_and(|id| self.dead_audio.contains(&id))
+    }
+}
+
+// Format 5 has explicit counts. For current maps the scanner retains each start
+// but clamps backwards ends, so a range check alone cannot establish ownership.
+pub(crate) fn check_zone_order(set: &SetIndex) -> Result<(), String> {
+    let ms = &set.kmp.multisamples;
+    if let Some(m) = ms.iter().find(|m| m.first_zone as usize > set.kmp.zones.len()) {
+        return Err(format!("RAM.KMP in {}: multisample \"{}\" starts past the end of the zone table. Repair the map before using or removing samples.", set_name(set), m.name.trim()));
+    }
+    if !set.kmp.older_format && (ms.first().is_some_and(|m| m.first_zone != 0) || ms.windows(2).any(|w| w[0].first_zone > w[1].first_zone)) {
+        return Err(format!("RAM.KMP in {} keeps its zones in an order the app cannot read safely yet. You can still organise the set without changing its samples.", set_name(set)));
+    }
+    Ok(())
+}
+
+fn check_map(src: &SetIndex) -> Result<(), String> {
+    for (i, reason) in &src.unreadable {
+        let rel = &src.files[*i].rel;
+        if classify(rel) == FileClass::Kmp {
+            return Err(format!("{rel} in {} could not be read ({reason}). Repair the file and reopen the set.", set_name(src)));
+        }
+    }
+    if src.kmp_file.is_none() && src.files.iter().any(|f| classify(&f.rel) == FileClass::Pcm) {
+        return Err(format!("{} has PCM files but MULTISMP/RAM.KMP is missing. Restore it and reopen the set.", set_name(src)));
+    }
+    Ok(())
+}
+
+/// An unreadable bank leaves an empty slot in the graph. Check those slots too,
+/// while allowing unrelated broken banks and genuinely empty slots.
+pub(crate) fn check_donor(set: &SetIndex, items: &[String]) -> Result<(), String> {
+    let check_bank = |bank: &str| {
+        for (i, _) in &set.unreadable {
+            let rel = &set.files[*i].rel;
+            let stem = std::path::Path::new(rel).file_stem().and_then(|s| s.to_str());
+            if classify(rel) == FileClass::Sounds && stem.is_some_and(|s| s.eq_ignore_ascii_case(bank)) {
+                return Err(format!("{rel} in {} could not be read. Repair the bank and reopen the set.", set_name(set)));
+            }
+        }
+        Ok(())
+    };
+    let mut needed = Vec::new();
+    for id in items {
+        match set.parse_id(id) {
+            Some(NodeRef::Sound(i)) => needed.push(i),
+            Some(NodeRef::File(t)) => {
+                for e in set.empty_refs.iter().filter(|e| e.tree == t) {
+                    check_bank(set.model.sound_banks()[e.bank].name)?;
+                }
+                for e in set.uses_of(NodeRef::File(t)) {
+                    if let NodeRef::Sound(i) = set.node_ref(e.node) {
+                        needed.push(i);
+                    }
+                }
+            }
+            _ => {
+                if let Some((bank, _)) = id.strip_prefix("sound:").and_then(|s| s.split_once('/')) {
+                    check_bank(bank)?;
+                }
+            }
+        }
+    }
+    if !needed.is_empty() {
+        check_map(set)?;
+    }
+    for i in needed {
+        let sound = &set.sounds[i];
+        if sound.scan.error.is_some() {
+            return Err(format!("A sound in {} in {} could not be read. Repair the bank and reopen the set.", set.files[sound.file].rel, set_name(set)));
+        }
+    }
+    Ok(())
+}
+
+/// A failed scan looks like an empty dependency list. Never use it to decide what can go.
+pub(crate) fn check_pruning(pool: &Pool<'_>) -> Result<(), String> {
+    let src = pool.src;
+    check_map(src)?;
+    check_zone_order(src)?;
+    check_keymaps(pool, 0, &mut HashMap::new(), |_| true)?;
+    for (i, reason) in &src.unreadable {
+        let rel = &src.files[*i].rel;
+        if classify(rel) == FileClass::Sounds {
+            return Err(format!("Cannot remove samples because {rel} could not be read ({reason}). Repair the file and reopen the set."));
+        }
+    }
+    if let Some(sound) = src.sounds.iter().find(|s| s.scan.error.is_some()) {
+        return Err(format!("Cannot remove samples because a sound in {} could not be read. Repair the bank and reopen the set.", src.files[sound.file].rel));
+    }
+    Ok(())
 }
 
 /// Work out the sample tables for an edit state.
@@ -292,14 +710,17 @@ pub fn layout(pool: &Pool<'_>, st: &EditState) -> Layout {
 
     if c.sample_addresses {
         for (i, s) in kmp.samples.iter().enumerate() {
-            let entry = src.pcm_by_id.get(&s.pcm_id).map(|loc| &src.pcm_files[loc.file as usize].scan.entries[loc.entry as usize]);
-            let real = entry.filter(|e| !e.encrypted).and_then(|e| e.address);
+            let real = plain_address(src, &s.pcm_id);
             if let Some(a) = real.filter(|a| *a != s.address) {
                 out.address_fixes.insert(i as u32, a);
             }
         }
     }
     if !(c.unlinked || c.unassigned || !st.freed.is_empty()) {
+        return out;
+    }
+    if let Err(e) = check_pruning(pool) {
+        out.merge.errors.push(e);
         return out;
     }
     // What encrypted MG sounds use can't be read, so in a set with MG content the two cleanup
@@ -343,23 +764,29 @@ pub fn layout(pool: &Pool<'_>, st: &EditState) -> Layout {
     for &sound in &st.freed {
         let scan = &src.sounds[sound].scan;
         for &j in &scan.multisamples {
-            let m = &kmp.multisamples[j as usize];
-            let zones = m.first_zone as usize..(m.end_zone as usize).min(kmp.zones.len());
-            may_ms[j as usize] |= kmp.zones[zones].iter().all(|&s| plain(s));
+            may_ms[j as usize] = true;
         }
         for &d in &scan.drum_samples {
             may_ds[d as usize] |= kmp.drum_samples[d as usize].samples.iter().all(|&s| plain(s));
         }
     }
-    let keep_ms: Vec<bool> = (0..kmp.multisamples.len()).map(|j| used_ms[j] || !may_ms[j]).collect();
+    let mut keep_ms = Vec::with_capacity(kmp.multisamples.len());
     let keep_ds: Vec<bool> = (0..kmp.drum_samples.len()).map(|d| used_ds[d] || !may_ds[d]).collect();
 
     // samples: played before, played after
     let n = kmp.samples.len();
     let (mut before, mut after) = (vec![false; n], vec![false; n]);
     for (j, m) in kmp.multisamples.iter().enumerate() {
-        for z in m.first_zone..m.end_zone.min(kmp.zones.len() as u32) {
-            let s = kmp.zones[z as usize] as usize;
+        let Some(zones) = kmp.zones.get(m.first_zone as usize..m.end_zone as usize) else {
+            out.merge.errors.push(format!(
+                "RAM.KMP: multisample \"{}\" has an invalid zone range ({}..{} of {}). Repair the map or delete without dependent samples.",
+                m.name.trim(), m.first_zone, m.end_zone, kmp.zones.len()
+            ));
+            return out;
+        };
+        keep_ms.push(used_ms[j] || !may_ms[j] || (!unlinked && !zones.iter().all(|&s| plain(s))));
+        for &s in zones {
+            let s = s as usize;
             if s < n {
                 before[s] = true;
                 after[s] |= keep_ms[j];
@@ -395,7 +822,8 @@ pub fn layout(pool: &Pool<'_>, st: &EditState) -> Layout {
     let staying: HashSet<[u8; 8]> = kmp.samples.iter().zip(&keep_smp).filter(|x| *x.1).map(|x| x.0.pcm_id).collect();
     out.dead_audio = kmp.samples.iter().zip(&keep_smp).filter(|x| !*x.1 && !staying.contains(&x.0.pcm_id)).map(|x| x.0.pcm_id).collect();
     if unassigned {
-        let named: HashSet<[u8; 8]> = kmp.samples.iter().map(|s| s.pcm_id).collect();
+        let mut named: HashSet<[u8; 8]> = kmp.samples.iter().map(|s| s.pcm_id).collect();
+        named.extend(out.merge.samples.iter().map(|&(set, s)| pool.set(set).kmp.samples[s as usize].pcm_id));
         for id in src.pcm_files.iter().flat_map(|f| &f.scan.entries).filter(|e| e.is_sample).filter_map(|e| e.sample_id) {
             if !named.contains(&id) && out.dead_audio.insert(id) {
                 out.orphan_audio += 1;
@@ -413,7 +841,7 @@ pub fn layout(pool: &Pool<'_>, st: &EditState) -> Layout {
 
 /// Bytes of sample memory the removed audio takes: `(sample size, preload)` as the keyboard counts.
 pub fn freed_memory(src: &SetIndex, l: &Layout) -> (u64, u64) {
-    src.pcm_files.iter().flat_map(|f| &f.scan.entries).filter(|e| e.is_sample && e.sample_id.is_some_and(|id| l.dead_audio.contains(&id))).fold((0, 0), |a, e| {
+    src.pcm_files.iter().flat_map(|f| &f.scan.entries).filter(|e| e.is_sample && l.drops(e)).fold((0, 0), |a, e| {
         let (size, preload) = src.model.pcm_cost(e.payload_len as u64);
         (a.0 + size, a.1 + preload)
     })
@@ -456,7 +884,7 @@ pub fn view(l: &Layout, pool: &Pool<'_>, kmp_file: &mut Option<usize>, files: &m
     if !l.dead_audio.is_empty() {
         for file in &mut pcm_files {
             let before = file.scan.entries.len();
-            file.scan.entries.retain(|e| !e.sample_id.is_some_and(|id| l.dead_audio.contains(&id)));
+            file.scan.entries.retain(|e| !l.drops(e));
             file.scan.korf.entries = file.scan.entries.len() as u32;
             if file.scan.entries.len() != before {
                 file.scan.korf.bad_checks.clear(); // rebuilt when written
@@ -519,10 +947,24 @@ pub fn view(l: &Layout, pool: &Pool<'_>, kmp_file: &mut Option<usize>, files: &m
 }
 
 pub fn pcm_lookup(pcm_files: &[PcmFile]) -> HashMap<[u8; 8], PcmLoc> {
-    let mut out = HashMap::new();
+    pcm_lookup_for_samples(pcm_files, &[])
+}
+
+/// When a copy occupies a lower-numbered file than the original, prefer the
+/// entry at the record's address. Otherwise keep the usual last entry per ID.
+pub(crate) fn pcm_lookup_for_samples(pcm_files: &[PcmFile], samples: &[crate::scan::SampleScan]) -> HashMap<[u8; 8], PcmLoc> {
+    let mut out = HashMap::<_, PcmLoc>::with_capacity(samples.len());
+    let mut addresses = None;
     for (f, file) in pcm_files.iter().enumerate() {
         for (e, entry) in file.scan.entries.iter().enumerate() {
             if let Some(id) = entry.sample_id {
+                if let Some(old) = out.get(&id) {
+                    let wanted = addresses.get_or_insert_with(|| samples.iter().map(|s| (s.pcm_id, s.address)).collect::<HashMap<_, _>>());
+                    let previous = &pcm_files[old.file as usize].scan.entries[old.entry as usize];
+                    if wanted.get(&id).is_some_and(|&a| previous.address == Some(a) && entry.address != Some(a)) {
+                        continue;
+                    }
+                }
                 out.insert(id, PcmLoc { file: f as u32, entry: e as u32 });
             }
         }
